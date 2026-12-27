@@ -19,10 +19,15 @@ from typing import Optional
 
 from PyQt6.QtCore import QStandardPaths
 
+from audio_defaults import FLAC_LEVEL
+
 
 APP_NAME = 'voice-transcriber'
 CONFIG_FILENAME = 'config.json'
 
+
+
+AUDIO_FORMATS = {'flac': ('flac', FLAC_LEVEL), 'wav': ('wav', 0), 'opus-voice': ('opus', 24_000)}
 
 
 @dataclass
@@ -47,6 +52,8 @@ class AppConfig:
     overlay_max_lines: int = 3
     overlay_hover_opacity: int = 20    # % видимости под курсором; 100 - не гасить     # строк в карточке, старые уезжают вверх
 
+    history_audio: bool = False  # сохранять только те источники, которые идут в субтитры
+    history_audio_format: str = 'flac'
     history_enabled: bool = True   # сохранять расшифровки (папка history рядом с настройками)
 
     # fast | balanced | stable
@@ -68,6 +75,9 @@ class AppConfig:
         clean = {k: v for k, v in d.items() if k in known}
         if 'english' not in d and d.get('translate'):
             clean['english'] = True     # 2.2: «Перевод» включал и английскую модель
+        # Old FLAC presets now use the single FLAC choice; keep explicit WAV/Opus.
+        fmt = clean.get('history_audio_format')
+        clean['history_audio_format'] = fmt if isinstance(fmt, str) and fmt in AUDIO_FORMATS else 'flac'
         return cls(**clean)
 
 # ============================================================

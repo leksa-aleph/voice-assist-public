@@ -78,3 +78,12 @@ discord_bridge/LICENSE.node.txt
 
 # сборка: spec - исходник, его храним
 !voice-assist.spec
+
+/runtime/
+/profile/
+/qa/
+/test-profile/
+*.timeline.txt
+*.jumps.json
+*.opus
+*.gguf

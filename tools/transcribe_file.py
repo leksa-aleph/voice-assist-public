@@ -56,7 +56,7 @@ def main():
         if not f.exists():
             sys.exit(f'Не найден: {f}')
     md = Path(__file__).resolve().parent.parent / 'models' / 'onnx'
-    stt = asr_onnx.GigaAM(md)
+    stt = asr_onnx.GigaAM(md, v4=True)
     vad = asr_onnx.SileroVad(md / 'silero_vad_v6.onnx')
     for f in files:
         t0 = time.time()

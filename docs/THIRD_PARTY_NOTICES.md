@@ -25,7 +25,10 @@ _internal/discord_bridge/node_modules.
 | Модель | Источник и преобразования |
 |---|---|
 | Silero VAD v6 | [Silero Team](https://github.com/snakers4/silero-vad), MIT. Поставляется модель ONNX. |
-| GigaAM v3 RNNT | [Salute Developers](https://github.com/salute-developers/GigaAM) и [ONNX-экспорт istupakov](https://huggingface.co/istupakov/gigaam-v3-onnx), MIT. Voice Assist разделяет графы кодировщика для CPU и DirectML и хранит общие веса в int8. Расчёт признаков основан на [onnx-asr](https://github.com/istupakov/onnx-asr), MIT. |
 | WeSpeaker ResNet34-LM | [WeSpeaker и pyannote](https://huggingface.co/pyannote/wespeaker-voxceleb-resnet34-LM), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Для Voice Assist модель экспортирована в ONNX. |
-| Parakeet TDT 0.6B v3 | [NVIDIA](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) и [ONNX-экспорт istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). В Voice Assist кодировщик разделён на графы для CPU и DirectML с общими весами int8. Только в полной сборке. |
 | opus-mt-tc-big-en-zle | [Helsinki-NLP](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-zle), [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0). Для Voice Assist модель экспортирована в ONNX и квантована в int8. Только в полной сборке. |
+| GigaAM v4 RNN-T | [ai-sage](https://huggingface.co/ai-sage/GigaAM-v4) и [ONNX от ai-babai](https://huggingface.co/ai-babai/gigaam-v4-onnx). © 2026 Giga, MIT. Кодировщики INT8 и FP16, отдельная голова RNN-T, словарь и мел-фильтры. Обработка признаков основана на [onnx-asr](https://github.com/istupakov/onnx-asr), MIT. |
+| Nemotron-3-Diarization | [NVIDIA](https://huggingface.co/nvidia/Nemotron-3-Diarization/tree/f667ed73aee57d40cc39428eb768b4fd87a0a29e), Nemotron-3-Diarization.q8_0.gguf. [OpenMDW 1.1](https://openmdw.ai/license/1-1/). Оригинальная модель переименована в nemotron.q8.gguf. |
+| NeMo-Speech.cpp | [NVIDIA NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp). © 2026 NVIDIA CORPORATION & AFFILIATES. Уведомления, лицензия и лицензии зависимостей входят в _internal/runtime/nemo/share/licenses. |
+
+Для Windows-сборки 1.1.0-beta использованы Python 3.12.10 и Node.js 24.20.0. Копии лицензий моделей и связанных компонентов находятся в папке docs/licenses в исходниках и в _internal/licenses/models в установленной программе.

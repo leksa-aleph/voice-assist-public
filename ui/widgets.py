@@ -315,6 +315,8 @@ class Toggle(AWidget):
         r = QRectF(self.rect()).adjusted(2, 3, -2, -3)
         t = max(0.0, min(1.0, self.k.value))
         p.setPen(Qt.PenStyle.NoPen)
+        if not self.isEnabled():
+            p.setOpacity(.38)
         p.setBrush(mix(white(0.12 + 0.04 * self.h.value), qc(self.accent), t))
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
         kr = r.height() / 2 - 3
@@ -615,12 +617,15 @@ class FadeLabel(AWidget):
         self.t.set(1.0)
         self.kick()
 
+    def label_rect(self):
+        return QRectF(self.rect())
+
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(AA)
         p.setFont(self._f)
         t = ease_out(self.t.value)
-        r = QRectF(self.rect())
+        r = self.label_rect()
         w = r.width() - 4
         if t < 1.0 and self._old:
             p.setPen(qc(self._old_color, 1 - t))
@@ -671,7 +676,7 @@ class Toast(AWidget):
         self._text = text
         self._kind = kind
         fm = QFontMetricsF(self._f)
-        w = int(min(self.parentWidget().width() - 40, fm.horizontalAdvance(text) + 62))
+        w = int(min(self.parentWidget().width() - 40, fm.horizontalAdvance(text) + 70))
         self.setFixedSize(w, 48)
         self.move((self.parentWidget().width() - w) // 2, 48)
         self.show()
@@ -798,6 +803,8 @@ class Popover(QWidget):
         return i if 0 <= i < len(self.items) else -1
 
     def mouseMoveEvent(self, e):
+        if self._closing:
+            return
         i = self._row_at(e.position())
         if i != self._hover:
             self._hover = i
@@ -812,6 +819,9 @@ class Popover(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, e):
+        if self._closing or e.button() != Qt.MouseButton.LeftButton:
+            e.accept()
+            return
         i = self._row_at(e.position())
         if i < 0:
             self._start_close()
@@ -820,14 +830,16 @@ class Popover(QWidget):
         if it.get('disabled'):
             return
         self.selected = it.get('id')
-        self.picked.emit(it)
         self._start_close()
+        self.picked.emit(it)
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape:
             self._start_close()
 
     def _start_close(self):
+        if self._closing:
+            return
         self._closing = True
         self.appear.set(0.0)
         clock().wake(self)

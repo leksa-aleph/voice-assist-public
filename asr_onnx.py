@@ -1,5 +1,5 @@
 """
-Модели без PyTorch: GigaAM v3 e2e RNNT, Silero VAD v6 и WeSpeaker ResNet34
+Модели без PyTorch: GigaAM e2e RNNT, Silero VAD v6 и WeSpeaker ResNet34
 на ONNX Runtime + numpy.
 
 Почему так. PyTorch держит пул потоков на все ядра и между вызовами
@@ -23,6 +23,7 @@ joint-сеть маленькие (LSTM 320 и три матрицы) - их с�
 """
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -31,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-import onnxruntime as ort
+from lazy_ort import ort
 
 SAMPLE_RATE = 16000
 FRAME_S = 0.04                  # кадр кодировщика: шаг 10 мс × прореживание 4
@@ -43,6 +44,13 @@ GPU_MODEL = 'v3_e2e_rnnt_encoder.gpu.onnx'
 WEIGHTS = 'v3_e2e_rnnt_encoder.npz'
 GPU_FRAMES = 1024               # окно видеокарты: 10.24 с звука, больше окна стриминга
 GPU_SAMPLES = (GPU_FRAMES - 1) * 160 + 320
+V4_DIR = 'gigaam-v4'
+V4_CPU_MODEL = 'encoder.int8.onnx'
+V4_GPU_MODEL = 'encoder.fp16.onnx'
+
+
+def gigaam_v4_enabled() -> bool:
+    return True
 
 
 def session_options(threads: int = 1) -> ort.SessionOptions:
@@ -64,7 +72,11 @@ def _preload_directml():
     копия другой версии; собранная программа подхватывала её, и кодировщик
     выдавал NaN. Уже загруженную библиотеку Windows больше не ищет.
     """
-    p = Path(ort.__file__).parent / 'capi' / 'DirectML.dll'
+    from importlib.util import find_spec
+    spec = find_spec('onnxruntime')
+    if spec is None or not spec.origin:
+        return
+    p = Path(spec.origin).parent / 'capi' / 'DirectML.dll'
     if not p.exists():
         return
     try:
@@ -74,17 +86,21 @@ def _preload_directml():
         pass
 
 
-_preload_directml()
+from functools import lru_cache
+_preload_directml = lru_cache(maxsize=1)(_preload_directml)
 
 
 def available_gpu() -> bool:
+    _preload_directml()
     return 'DmlExecutionProvider' in ort.get_available_providers()
 
 
 def gpu_models_present() -> bool:
     """Модели для видеокарты есть (в версии «без видеокарты» их нет)."""
     from paths import resource_path
-    return ((model_dir() / GPU_MODEL).exists()
+    if gigaam_v4_enabled():
+        return (model_dir() / V4_DIR / V4_GPU_MODEL).is_file()
+    return ((model_dir() / GPU_MODEL).is_file()
             or (Path(resource_path('models/parakeet')) / 'encoder-model.gpu.onnx').exists())
 
 
@@ -303,12 +319,20 @@ def kaldi_fbank(wav: np.ndarray, fbank: np.ndarray) -> np.ndarray:
 # ============================================================
 
 class GigaAM:
-    def __init__(self, model_dir: Path, gpu: bool = False, threads: int = 1):
+    def __init__(self, model_dir: Path, gpu: bool = False, threads: int = 1, *, v4: bool = False):
         model_dir = Path(model_dir)
-        with np.load(model_dir / 'fbanks.npz') as d:
-            self._features = _GigaamFeatures(d['gigaam_v3'], d['gigaam_v3_window'])
+        self._v4 = v4
+        if v4:
+            model_dir = model_dir / V4_DIR
+            with np.load(model_dir / 'mel.npz') as d:
+                self._features = _GigaamFeatures(d['filterbank'], d['window'])
+            vocab = 'vocab.txt'
+        else:
+            with np.load(model_dir / 'fbanks.npz') as d:
+                self._features = _GigaamFeatures(d['gigaam_v3'], d['gigaam_v3_window'])
+            vocab = 'v3_e2e_rnnt_vocab.txt'
         self.vocab: list[str] = [''] * 1025
-        with open(model_dir / 'v3_e2e_rnnt_vocab.txt', encoding='utf-8') as f:
+        with open(model_dir / vocab, encoding='utf-8') as f:
             for line in f:
                 tok, idx = line.rstrip('\n').rsplit(' ', 1)
                 self.vocab[int(idx)] = tok
@@ -325,19 +349,22 @@ class GigaAM:
         self._load_head(model_dir)
 
     def _open_cpu(self, threads: int) -> ort.InferenceSession:
+        if self._v4:
+            return ort.InferenceSession(str(self._dir / V4_CPU_MODEL), session_options(threads),
+                                        providers=['CPUExecutionProvider'])
         return open_cpu_session(self._dir / CPU_MODEL, self._dir / WEIGHTS, threads)
 
     def _open_gpu(self):
         # DirectML не умеет int8-умножения - для видеокарты модель в fp16.
         # И длина окна у неё одна на всё: с меняющейся длиной DirectML
         # не собирает граф целиком и работает медленнее процессора.
-        path = self._dir / GPU_MODEL
         if not available_gpu():
             self.gpu_error = 'no-gpu'
             return
         if gpu_lost:
             self.gpu_error = 'lost'
             return
+        path = self._dir / (V4_GPU_MODEL if self._v4 else GPU_MODEL)
         if not path.exists():
             self.gpu_error = 'no-model'
             return
@@ -345,7 +372,7 @@ class GigaAM:
         # собирает граф, который выдаёт мусор. Достаточно всегда подавать одну.
         try:
             with GPU_LOCK:
-                self._gpu = open_gpu_session(path, self._dir / WEIGHTS)
+                self._gpu = open_gpu_session(path, None if self._v4 else self._dir / WEIGHTS)
                 gpu_selfcheck_twice(self._gpu_selfcheck)
             self.gpu = True
         except Exception as e:
@@ -464,6 +491,7 @@ class GigaAM:
 
     def _greedy(self, proj: np.ndarray, lens: np.ndarray) -> list[Hypothesis]:
         """Жадный RNNT сразу для всего батча: на шаге одна матрица на всех."""
+        max_tokens_per_step = 10 if self._v4 else MAX_TOKENS_PER_STEP
         B = proj.shape[0]
         H = self.hidden
         h = np.zeros((B, H), np.float32)
@@ -486,7 +514,7 @@ class GigaAM:
                 h[idx], c[idx] = nh, nc
                 dec[idx] = nh @ self._pred_w + self._pred_b
                 emitted[idx] += 1
-            step = ~emit | (emitted[active] >= MAX_TOKENS_PER_STEP)
+            step = ~emit | (emitted[active] >= max_tokens_per_step)
             adv = active[step]
             t[adv] += 1
             emitted[adv] = 0

@@ -5,7 +5,7 @@
 tests.test_core сверяет, что они не разъехались.
 """
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 STAGE = 'beta'      # '' - обычный выпуск
 
 LABEL = f'{VERSION} {STAGE}'.strip()            # «1.0.0 beta» - в интерфейсе

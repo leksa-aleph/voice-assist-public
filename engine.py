@@ -23,18 +23,19 @@ from __future__ import annotations
 
 import collections
 import itertools
+import logging
 import queue
 import sys
 import threading
 import time
 from dataclasses import dataclass
-from enum import Enum, auto
 from typing import Optional
 
 import numpy as np
 from PyQt6.QtCore import QObject, pyqtSignal
 
 import asr_onnx
+from engine_state import EngineState
 import audio_source
 import history
 import metrics
@@ -117,6 +118,7 @@ DISCORD_MATCH_PAD_S = 0.4
 
 LINK_CHECK_INTERVAL_S = 5
 AUDIO_QUEUE_MAX_BLOCKS = 512
+STARTUP_QUEUE_BLOCKS = 2048  # ~32 s for two concurrent 16 kHz sources
 SOURCE_IDLE_DROP_S = 120
 
 MAX_BATCH = 6
@@ -184,14 +186,6 @@ def _blocks(ms: float) -> int:
 # СОСТОЯНИЯ
 # ============================================================
 
-class EngineState(Enum):
-    IDLE = auto()
-    LOADING = auto()
-    READY = auto()
-    RUNNING = auto()
-    ERROR = auto()
-
-
 @dataclass
 class _Piece:
     """Кусок фразы одного говорящего. Обычно кусок на всю фразу."""
@@ -235,6 +229,7 @@ class _Utt:
         self.done = False
         self.dropped = 0                # блоки раньше этого уже освобождены
         self.run = 0                    # номер запуска записи (для перевода)
+        self.session: Optional[_SttScheduler] = None
 
     def audio(self, b0: int, b1: int) -> np.ndarray:
         b0 = max(b0, self.dropped)
@@ -312,6 +307,9 @@ class _TranslateWorker:
         self._segs: dict[tuple, dict] = {}         # (run, key, seg) -> части и черновик
         self._latest: dict[tuple, int] = {}         # самый свежий черновик куска
         self._tickets = itertools.count(1)
+        self._lifetime = threading.Lock()
+        self._flushes = 0
+        self._closing = False
         self._thread = threading.Thread(target=self._loop, daemon=True, name='translate')
         self._thread.start()
 
@@ -323,8 +321,30 @@ class _TranslateWorker:
         self._latest[(run, key, seg)] = n
         self._q.put(('draft', run, key, seg, who, text, n, end, time.monotonic()))
 
+    def retain_for_flush(self) -> bool:
+        # Switching languages or unloading a model may close a translator while
+        # the last live utterance is still being decoded.
+        with self._lifetime:
+            if self._closing:
+                return False
+            self._flushes += 1
+            return True
+
+    def finish_run(self, run: int):
+        done = threading.Event()
+        with self._lifetime:
+            self._q.put(('end', run, done))
+            self._flushes -= 1
+            if self._closing and self._flushes == 0:
+                self._q.put(None)
+        while self._thread.is_alive() and not done.wait(.1):
+            pass
+
     def close(self):
-        self._q.put(None)
+        with self._lifetime:
+            self._closing = True
+            if self._flushes == 0:
+                self._q.put(None)
 
     def _translate(self, text: str, keep: tuple, submitted: float) -> tuple[str, list, float]:
         t0 = time.monotonic()
@@ -364,13 +384,18 @@ class _TranslateWorker:
                         del self._segs[k]
                     for k in [k for k in self._latest if k[0] == run]:
                         del self._latest[k]
+                    if len(job) > 2:
+                        job[2].set()
                     continue
                 k = (run, job[2], job[3])
                 if kind == 'sent':
                     _, _, key, seg, who, text, end, t = job
                     st = self._seg(k)
                     st['end'] = max(st['end'], end)
-                    if translate_onnx.is_russian(text):
+                    if translate_onnx.is_mixed(text):
+                        out = translate_onnx.translate_for_display(self.translator, text)
+                        st['parts'].append((out, out != text, text))
+                    elif translate_onnx.is_russian(text):
                         st['parts'].append((text, False, text))
                     else:
                         src, keep = st.get('draft_src', ''), tuple(st['ids'])
@@ -396,7 +421,10 @@ class _TranslateWorker:
                     st = self._seg(k)
                     st['ticket'] = n
                     st['end'] = max(st['end'], end)
-                    if translate_onnx.is_russian(text):
+                    if translate_onnx.is_mixed(text):
+                        # Translate mixed speech only on commit; don't send unstable word fragments.
+                        st['draft'], st['ids'], st['prev'] = (text if self.engine.view == 'trans' else ''), [], None
+                    elif translate_onnx.is_russian(text):
                         st['draft'], st['ids'], st['prev'] = (text if self.engine.view == 'trans' else ''), [], None
                     else:
                         new = self._translate(text, tuple(st['ids']), t)[1]
@@ -412,7 +440,8 @@ class _TranslateWorker:
                     _, _, key, seg, who, text, started, sid = job
                     st = self._segs.pop(k, None) or {'parts': []}
                     self._latest.pop(k, None)
-                    tr = _join_parts([p for p in st['parts'] if p[1]])
+                    parts = st['parts']
+                    tr = _join_parts(parts) if any(p[1] for p in parts) else ''
                     self.engine.history.add(key, who, text, started, tr=tr, sid=sid)
             except Exception as e:
                 print(f'перевод: {e}', file=sys.stderr)
@@ -468,8 +497,15 @@ class _SttScheduler:
     поток старого запуска не может проснуться в новом.
     """
 
-    def __init__(self, run_batch):
+    def __init__(self, run_batch, run=0, sid=None, vad=None):
         self._run_batch = run_batch
+        self.run = run
+        self.sid = sid
+        self.vad = vad
+        self.draining = False
+        self._sealed = False
+        self.last_stt = None
+        self.translator = None
         self._cond = threading.Condition()
         self._finals: collections.deque[_Job] = collections.deque()
         self._partials: dict[str, _Job] = {}
@@ -486,9 +522,28 @@ class _SttScheduler:
             self._partials.clear()
             self._cond.notify_all()
 
+    def begin_drain(self, stt, translator):
+        """Stop drafts immediately; accept final utterances until VAD reaches EOF."""
+        with self._cond:
+            self.last_stt = stt
+            if translator is not None and translator.retain_for_flush():
+                self.translator = translator
+            self.draining = True
+            self._partials.clear()
+
+    def finish_drain(self):
+        """Called off the GUI thread after all captured samples have passed VAD."""
+        with self._cond:
+            self._sealed = True
+            self._cond.notify_all()
+        self._thread.join()
+        if self.translator is not None:
+            self.translator.finish_run(self.run)
+        self.last_stt = self.translator = self.vad = None
+
     def submit(self, job: _Job):
         with self._cond:
-            if self.stopped:
+            if self.stopped or self._sealed or (self.draining and not job.final):
                 return
             if job.final:
                 p = self._partials.get(job.key)
@@ -526,6 +581,9 @@ class _SttScheduler:
         while True:
             with self._cond:
                 while not self.stopped and not self._finals and not self._partials:
+                    if self._sealed:
+                        self.stopped = True
+                        return
                     self._cond.wait()
                 if self.stopped:
                     return
@@ -543,9 +601,13 @@ class _SttScheduler:
 
 class TranscriberEngine(QObject):
     state_changed = pyqtSignal(object)            # EngineState
+    _connections = pyqtSignal(object, object)
+    _bundle_ready = pyqtSignal(object, bool)
+    _capture_failed = pyqtSignal(object, str)
     load_progress = pyqtSignal(str, int, int)     # step, done, total
     error_occurred = pyqtSignal(str)
     status_message = pyqtSignal(str)
+    audio_saved = pyqtSignal(str)                # finalized audio-only session id
     device_changed = pyqtSignal(bool, str)        # на видеокарте ли, ошибка видеокарты
     mode_changed = pyqtSignal(bool, str)          # английская ли модель, ошибка
 
@@ -568,19 +630,36 @@ class TranscriberEngine(QObject):
         self._tr: Optional[_TranslateWorker] = None
         # смена модели (язык, видеокарта) - по одной за раз и под последние настройки
         self._cfg_lock = threading.Lock()
+        # Loader/reconfigure do the native work off-thread. This gate only
+        # protects publication, invalidation, and lightweight state changes.
+        self._model_gate = threading.RLock()
+        self._load_ticket: Optional[threading.Event] = None
+        self._ending_runs: set[threading.Event] = set()
+        self._model_releases: set[threading.Event] = set()
+        self._audio_finishing = []
         self._cfg_gen = 0
         self._run = 0                   # номер запуска записи: старые переводы в новый не попадают
 
         # запуск
         self._audio_q: Optional[queue.Queue] = None
+        self._input_gate = threading.Lock()
         self._sched: Optional[_SttScheduler] = None
         self._stop_event = threading.Event()
         self._vad_thread: Optional[threading.Thread] = None
         self._watchdog_thread: Optional[threading.Thread] = None
-        self._streams: list = []
-        self._streams_lock = threading.Lock()
+        # Each capture worker owns its streams until they close. Serialize successive
+        # runs, without making the GUI wait for a stalled WASAPI start/stop.
+        self._capture_lock = threading.Lock()
+        self._capture_wake = threading.Event()
+        self._connections.connect(self._on_connections)
+        self._bundle_ready.connect(self._on_bundle_ready)
+        self.connected = frozenset()
+        self.buffering = False
+        self.finishing_start = False
+        self._buffer_warned = False
+        self._capture_failed.connect(self._on_capture_failed)
         self._sys_source_id: Optional[str] = None
-        self._mic_source_id: Optional[str] = None
+        self._mic_selection: tuple[Optional[str], Optional[str]] = (None, None)
         self.discord = None
 
         # Discord-бот
@@ -589,6 +668,8 @@ class TranscriberEngine(QObject):
 
         # история расшифровок: сеанс - от start() до stop()
         self.history = history.Recorder()
+        self._audio_recorder = None
+        self._audio_only = False
 
         # последний узнанный голос по источнику (трогает только поток STT)
         self._last_spk: dict[str, tuple[str, float]] = {}
@@ -607,6 +688,10 @@ class TranscriberEngine(QObject):
     @property
     def state(self) -> EngineState:
         return self._state
+
+    @property
+    def audio_only_active(self) -> bool:
+        return self._audio_only and self._state in (EngineState.STARTING, EngineState.RUNNING)
 
     def _set_state(self, s: EngineState):
         if self._state != s:
@@ -649,68 +734,115 @@ class TranscriberEngine(QObject):
 
     # ---------- загрузка моделей ----------
 
-    def load_models(self):
-        """Блокирующая загрузка. Вызывать из рабочего потока."""
-        if self._state in (EngineState.READY, EngineState.RUNNING, EngineState.LOADING):
+    def begin_model_load(self):
+        """Reserve an explicit startup request before handing it to the loader."""
+        with self._model_gate:
+            if self._audio_only or self._state not in (EngineState.IDLE, EngineState.ERROR):
+                return None
+            ticket = self._load_ticket = threading.Event()
+            self._set_state(EngineState.LOADING)
+            return ticket
+
+    def _load_step(self, ticket, step, done):
+        with self._model_gate:
+            if self._load_ticket is not ticket or ticket.is_set():
+                return False
+            self.load_progress.emit(step, done, len(LOAD_STEPS))
+            return True
+
+    def load_models(self, ticket=None):
+        """Build a private bundle; a canceled load must never publish its models."""
+        if ticket is None:
+            ticket = self.begin_model_load()
+        if ticket is None:
             return
-        self._set_state(EngineState.LOADING)
-        total = len(LOAD_STEPS)
-        try:
-            md = asr_onnx.model_dir()
-            self.load_progress.emit('vad', 0, total)
-            self.vad = asr_onnx.SileroVad(md / 'silero_vad_v6.onnx')
-            self.load_progress.emit('vad', 1, total)
-
-            self.embedder = asr_onnx.SpeakerEmbedder(md)
-            self.load_progress.emit('embedder', 2, total)
-
-            try:
-                self.stt = self._make_stt()
-            except Exception as e:
-                if not self.multilang:
-                    raise
-                # английская модель не встала - субтитры всё равно нужны
-                print(f'английская модель: {e}', file=sys.stderr)
-                self.multilang = False
-                self.mode_changed.emit(False, str(e)[:200])
-                self.stt = self._make_stt()
-            self._set_device(self.stt)
-            self.load_progress.emit('stt', 3, total)
-
-            self.voice_db = voices.load_centroids()
-            self.load_progress.emit('voices', 4, total)
-
-            self._warmup()
-            self._tune_threads(self.stt)
-            if self._need_translator():
+        with self._cfg_lock:
+            while not ticket.is_set():
+                stt = None
+                published = False
+                with self._model_gate:
+                    requested = self.use_gpu, self.multilang, self.view
                 try:
-                    self._start_translator(self._make_translator())
-                except Exception as e:
-                    print(f'переводчик: {e}', file=sys.stderr)
-                    self.view = 'orig'
-                    self.mode_changed.emit(self.multilang, str(e)[:200])
-            self.load_progress.emit('warmup', 5, total)
+                    if not self._load_step(ticket, 'vad', 0):
+                        return
+                    md = asr_onnx.model_dir()
+                    vad = asr_onnx.SileroVad(md / 'silero_vad_v6.onnx')
+                    if not self._load_step(ticket, 'vad', 1):
+                        return
 
-            self._set_state(EngineState.READY)
-            self.status_message.emit('Готов')
-        except Exception as e:
-            import traceback
-            print(f'=== Ошибка загрузки моделей ===\n{traceback.format_exc()}',
-                  file=sys.stderr)
-            self._set_state(EngineState.ERROR)
-            self.error_occurred.emit(f'Ошибка загрузки моделей: {e}')
+                    embedder = asr_onnx.SpeakerEmbedder(md)
+                    if not self._load_step(ticket, 'embedder', 2):
+                        return
 
-    def _warmup(self):
-        """Первые прогоны выделяют память под тензоры - пусть это будет до первой фразы."""
+                    stt = self._make_stt()
+                    if not self._load_step(ticket, 'stt', 3):
+                        return
+
+                    voice_db = voices.load_centroids()
+                    if not self._load_step(ticket, 'voices', 4):
+                        return
+                    self._warmup(stt, embedder)
+                    if ticket.is_set():
+                        return
+                    self._tune_threads(stt)
+                    if ticket.is_set():
+                        return
+
+                    translator = None
+                    translation_error = ''
+                    if self._need_translator(requested[1], requested[2]):
+                        try:
+                            translator = self._make_translator()
+                        except Exception as exc:
+                            translation_error = str(exc)[:200]
+                    with self._model_gate:
+                        if self._load_ticket is not ticket or ticket.is_set() or self._audio_only:
+                            return
+                        if (requested != (self.use_gpu, self.multilang, self.view)
+                                or getattr(stt, 'want_gpu', requested[0]) != requested[0]):
+                            continue  # UI switched options during the native call.
+                        self.stt, self.vad, self.embedder, self.voice_db = stt, vad, embedder, voice_db
+                        published = True
+                        self._load_ticket = None
+                        if translator is not None:
+                            self._start_translator(translator)
+                        elif translation_error:
+                            self.view = 'orig'
+                        self._set_device(stt)
+                        if translation_error:
+                            self.mode_changed.emit(self.multilang, translation_error)
+                        self.load_progress.emit('warmup', 5, len(LOAD_STEPS))
+                        if self.buffering:
+                            self._bundle_ready.emit(self._stop_event, True)
+                        else:
+                            self._set_state(EngineState.READY)
+                            self.status_message.emit('Готов')
+                        return
+                except Exception as exc:
+                    with self._model_gate:
+                        if self._load_ticket is not ticket or ticket.is_set() or self._audio_only:
+                            return
+                        self._load_ticket = None
+                        import traceback
+                        print(f'=== Ошибка загрузки моделей ===\n{traceback.format_exc()}', file=sys.stderr)
+                        if self.buffering:
+                            self._bundle_ready.emit(self._stop_event, False)
+                        else:
+                            self._set_state(EngineState.ERROR)
+                        self.error_occurred.emit(f'Ошибка загрузки моделей: {exc}')
+                    return
+                finally:
+                    if stt is not None and not published:
+                        asr_onnx.release_gpu(stt)
+
+    def _warmup(self, stt, embedder):
+        """Reserve tensor buffers without exposing a half-loaded model."""
         rng = np.random.default_rng(0)
-
-        def noise(sec):
-            return (rng.standard_normal(int(sec * SAMPLE_RATE)) * 0.01).astype(np.float32)
-
         t0 = time.perf_counter()
         try:
-            self._warm(self.stt)
-            self.embedder.embed(noise(2.0))
+            self._warm(stt)
+            noise = (rng.standard_normal(2 * SAMPLE_RATE) * 0.01).astype(np.float32)
+            embedder.embed(noise)
         except Exception as e:
             print(f'warmup: {e}', file=sys.stderr)
         print(f'warmup: {time.perf_counter() - t0:.2f}s')
@@ -726,16 +858,14 @@ class TranscriberEngine(QObject):
         stt.recognize([noise(2.5), noise(2.0)])
 
     def _make_stt(self):
-        if self.multilang:
-            import asr_parakeet
-            stt = asr_parakeet.Parakeet(asr_parakeet.model_dir(), gpu=self.use_gpu)
-        else:
-            stt = asr_onnx.GigaAM(asr_onnx.model_dir(), gpu=self.use_gpu)
-        stt.want_gpu = self.use_gpu     # просили видеокарту - не пересобирать, если она не подошла
+        gpu = self.use_gpu
+        stt = asr_onnx.GigaAM(asr_onnx.model_dir(), gpu=gpu, v4=True)
+        stt.want_gpu = gpu     # не пересобирать, если запрошенная видеокарта не подошла
         return stt
 
-    def _need_translator(self) -> bool:
-        if not self.multilang or self.view == 'orig':
+    def _need_translator(self, multilang=None, view=None) -> bool:
+        if not (self.multilang if multilang is None else multilang) or (
+                self.view if view is None else view) == 'orig':
             return False
         import translate_onnx
         return translate_onnx.available()
@@ -751,31 +881,27 @@ class TranscriberEngine(QObject):
             old.close()
 
     def set_language(self, multilang: bool):
-        """
-        Английская речь: распознаёт многоязычная Parakeet (английский, русский
-        и ещё 23 языка), законченные английские предложения переводятся на
-        русский. Модели грузятся рядом, старые работают, пока новые не готовы.
-        """
-        self.multilang = bool(multilang)
-        self._reconfigure()
+        """Enable EN-to-RU translation without changing the ASR model."""
+        with self._model_gate:
+            self.multilang = bool(multilang)
+            self._reconfigure()
 
     def set_view(self, view: str):
         """Что показывать в английском режиме: 'orig', 'both' или 'trans'."""
-        self.view = view if view in VIEWS else 'both'
-        self._reconfigure()
+        with self._model_gate:
+            self.view = view if view in VIEWS else 'both'
+            self._reconfigure()
 
     def set_gpu(self, on: bool):
         """Переключить распознавание между процессором и видеокартой на ходу."""
-        self.use_gpu = bool(on)
-        self._reconfigure()
+        with self._model_gate:
+            self.use_gpu = bool(on)
+            self._reconfigure()
 
     def _reconfigure(self):
-        """
-        Привести модели к настройкам (язык, вид, видеокарта). Сборка идёт в
-        своём потоке, по одной за раз; если пока она шла, настройки снова
-        поменялись, результат выбрасывается и собирается под новые.
-        """
-        if self.stt is None:
+        # The initial loader compares its snapshot before committing; no second
+        # thread is needed until a loaded model really exists.
+        if self.stt is None or self._audio_only:
             return
         self._cfg_gen += 1
         gen = self._cfg_gen
@@ -783,56 +909,56 @@ class TranscriberEngine(QObject):
 
     def _apply_config(self, gen: int):
         with self._cfg_lock:
-            if gen != self._cfg_gen:
-                return              # есть запрос новее - он и соберёт, и ответит
-            if self.stt is None:
-                self._config_idle()
-                return
-            import asr_parakeet
-            multilang, use_gpu = self.multilang, self.use_gpu
-            want = asr_parakeet.Parakeet if multilang else asr_onnx.GigaAM
-            stt = self.stt
+            with self._model_gate:
+                if gen != self._cfg_gen:
+                    return
+                old = self.stt
+                if old is None:
+                    self._config_idle()
+                    return
+                gpu, multilang, view = self.use_gpu, self.multilang, self.view
+                had_translator = self._tr is not None
+            stt = old
             error = ''
             try:
-                if not isinstance(stt, want) or getattr(stt, 'want_gpu', None) != use_gpu:
+                if not isinstance(old, asr_onnx.GigaAM) or getattr(old, 'want_gpu', None) != gpu:
                     stt = self._make_stt()
                     self._warm(stt)
                     self._tune_threads(stt)
-            except Exception as e:
-                print(f'смена модели: {e}', file=sys.stderr)
-                error = str(e)[:200]
-                stt = self.stt
-                if multilang and not isinstance(stt, asr_parakeet.Parakeet):
-                    self.multilang = multilang = False
+            except Exception as exc:
+                print(f'смена модели: {exc}', file=sys.stderr)
+                error = str(exc)[:200]
+                if stt is not old:
+                    asr_onnx.release_gpu(stt)
+                stt = old
             translator = None
-            need = self._need_translator()
-            if need and self._tr is None:
+            need = self._need_translator(multilang, view)
+            translator_error = False
+            if need and not had_translator:
                 try:
                     translator = self._make_translator()
-                except Exception as e:
-                    print(f'переводчик: {e}', file=sys.stderr)
-                    error = error or str(e)[:200]
-                    self.view = 'orig'
-                    need = False
-            if gen != self._cfg_gen or self.stt is None:
-                if stt is not self.stt:
-                    asr_onnx.release_gpu(stt)
-                if self.stt is None:
-                    self._config_idle()     # пока собирали, модели выгрузили
-                return                      # иначе настройки поменялись - соберёт следующий
-            if stt is not self.stt:
-                old, self.stt = self.stt, stt
-                self._stt_hist.clear()
-                # сессия видеокарты выгружается в очереди к ней, а не когда
-                # сборщик мусора доберётся - посреди окна новой модели
-                asr_onnx.release_gpu(old)
-            if translator is not None:
-                self._start_translator(translator)
-            elif not need and self._tr is not None:
-                self._tr.close()
-                self._tr = None
-            self._set_device(stt)
-            self.mode_changed.emit(self.multilang, error)
+                except Exception as exc:
+                    print(f'переводчик: {exc}', file=sys.stderr)
+                    error = error or str(exc)[:200]
+                    translator_error, need = True, False
+            with self._model_gate:
+                valid = gen == self._cfg_gen and old is self.stt and not self._audio_only
+                if valid:
+                    if stt is not old:
+                        self.stt = stt
+                        self._stt_hist.clear()
+                        self._retire_stt(old)
+                    if translator_error:
+                        self.view = 'orig'
+                    if translator is not None:
+                        self._start_translator(translator)
+                    elif not need and self._tr is not None:
+                        self._tr.close()
+                        self._tr = None
+                    self._set_device(stt)
+                    self.mode_changed.emit(self.multilang, error)
+            if not valid and stt is not old:
+                asr_onnx.release_gpu(stt)
 
     def _config_idle(self):
         """Моделей нет - собирать нечего; интерфейс ждёт ответа, чтобы отпустить переключатели."""
@@ -876,21 +1002,61 @@ class TranscriberEngine(QObject):
         stt.set_threads(threads)
         print(f'распознавание: x{speed:.0f} на одном потоке, потоков: {threads}')
 
-    def unload_models(self):
-        if self._state == EngineState.RUNNING:
-            self.stop()
-        self.vad = None
-        self.embedder = None
-        old, self.stt = self.stt, None
-        if old is not None:
-            asr_onnx.release_gpu(old)
-        if self._tr is not None:
-            self._tr.close()
-            self._tr = None
-        self.voice_db = {}
+    def _retire_stt(self, model):
+        """Release off the UI thread, after any accepted last phrases are safe."""
+        if model is None:
+            return
+        finished_runs = tuple(self._ending_runs)
+        freed = threading.Event()
+        self._model_releases.add(freed)
+
+        def release():
+            try:
+                for event in finished_runs:
+                    event.wait()
+                asr_onnx.release_gpu(model)
+            finally:
+                with self._model_gate:
+                    self._model_releases.discard(freed)
+
+        threading.Thread(target=release, daemon=True, name='release-subtitle-model').start()
+
+    def cancel_model_work(self):
+        with self._model_gate:
+            if self._load_ticket is not None:
+                self._load_ticket.set()
+                self._load_ticket = None
+            self._cfg_gen += 1
+
+    def _discard_models(self):
+        with self._model_gate:
+            self.cancel_model_work()
+            self.vad = self.embedder = None
+            old, self.stt = self.stt, None
+            self._retire_stt(old)
+            if self._tr is not None:
+                self._tr.close()
+                self._tr = None
+            self.voice_db = {}
+            self.device_name = ''
         overlay.push_clear()
+
+    def unload_models(self, *, announce=True):
+        if self.buffering:
+            return
+        if self._state in (EngineState.STARTING, EngineState.RUNNING):
+            self.stop()
+        self._discard_models()
         self._set_state(EngineState.IDLE)
-        self.status_message.emit('Модели выгружены')
+        if announce:
+            self.status_message.emit('Модели выгружены')
+
+    def can_exit(self):
+        """Take a nonblocking snapshot before releasing the Qt process/profile."""
+        self._audio_finishing[:] = [rec for rec in self._audio_finishing if not rec.wait(0)]
+        with self._model_gate:
+            return not (self.finishing_start or self._audio_finishing or self._ending_runs or
+                        self._model_releases or self._cfg_lock.locked())
 
     def reload_voices(self):
         self.voice_db = voices.load_centroids()
@@ -922,32 +1088,73 @@ class TranscriberEngine(QObject):
     # ---------- start / stop ----------
 
     def start(self, mic_source_id: Optional[str], sys_source_id: Optional[str],
-              allow_no_sources: bool = False):
+              allow_no_sources: bool = False, save_audio: bool = False, audio_format: str = 'flac',
+              *, audio_only: bool = False, mic_source_name: Optional[str] = None) -> bool:
         """
         Если источник сейчас не виден (Discord ещё не запущен), watchdog
         подхватит его, когда появится. allow_no_sources - для режима, где
         звук приходит только от Discord-бота.
         """
-        if self._state != EngineState.READY:
-            self.error_occurred.emit('Модели не готовы')
-            return
-        if not mic_source_id and not sys_source_id and not allow_no_sources:
-            self.error_occurred.emit('Не выбран ни один источник')
-            return
+        allowed = (EngineState.IDLE, EngineState.LOADING, EngineState.READY,
+                   EngineState.ERROR) if audio_only else (EngineState.READY, EngineState.LOADING)
+        if self._state not in allowed:
+            self.error_occurred.emit('Сначала завершите текущую операцию' if audio_only else 'Модели не готовы')
+            return False
+        if not mic_source_id and not sys_source_id and (audio_only or not allow_no_sources):
+            self.error_occurred.emit('Выберите микрофон или приложение' if audio_only else 'Не выбран ни один источник')
+            return False
 
-        self._mic_source_id = mic_source_id
+        with self._model_gate:
+            if self._state not in allowed or self.finishing_start:
+                return False
+            self.buffering = not audio_only and self._state == EngineState.LOADING
+            if self.buffering and self._load_ticket is None:
+                self.buffering = False
+                return False
+            self.connected = frozenset()
+            self._buffer_warned = False
+            self._stop_event = stop_event = threading.Event()
+            self._audio_only = bool(audio_only)
+            if audio_only:
+                # Protect the transition even if a native load finishes at this moment.
+                self._discard_models()
+        self._mic_selection = (mic_source_id, mic_source_name)
         self._sys_source_id = sys_source_id
-        self._stop_event = stop_event = threading.Event()
-        self._audio_q = q = queue.Queue(maxsize=AUDIO_QUEUE_MAX_BLOCKS)
-        self._sched = sched = _SttScheduler(self._run_batch)
+        self._capture_wake = wake = threading.Event()
+        capacity = STARTUP_QUEUE_BLOCKS if self.buffering else AUDIO_QUEUE_MAX_BLOCKS
+        self._audio_q = None if audio_only else queue.Queue(maxsize=capacity)
         self._bot_streams = {}
         self._last_spk.clear()
         self._run += 1
-        metrics.reset()                 # задержка по этапам - за этот запуск
+        if not audio_only:
+            metrics.reset()
         self.history.begin()
-        sched.start()
+        sid = self.history.session_id
+        self._sched = None
+        if audio_only or (save_audio and self.history.enabled):
+            from session_audio import AudioRecorder, manifest
+            from config import AUDIO_FORMATS
+            codec, level = AUDIO_FORMATS.get(audio_format, AUDIO_FORMATS['flac'])
+            def completed(error):
+                if error:
+                    self.error_occurred.emit(f'Аудио: {error}')
+                if audio_only:
+                    if manifest(sid) is not None:
+                        self.audio_saved.emit(sid)
+                    elif not error:
+                        self.status_message.emit('Аудио не сохранено: от источника не поступил звук')
+            try:
+                self._audio_recorder = AudioRecorder(sid, completed, codec=codec, level=level)
+            except (OSError, RuntimeError, ValueError) as e:
+                self.error_occurred.emit(f'Не удалось начать сохранение аудио: {e}')
+                if audio_only:
+                    stop_event.set()
+                    self.history.end()
+                    self._audio_only = False
+                    self._set_state(EngineState.IDLE)
+                    return False
 
-        rpc_app = _load_discord_app() if discord_rpc is not None and self.discord is None else None
+        rpc_app = _load_discord_app() if not audio_only and discord_rpc is not None and self.discord is None else None
         if rpc_app:
             try:
                 self.discord = discord_rpc.DiscordSpeakers(*rpc_app)
@@ -956,67 +1163,152 @@ class TranscriberEngine(QObject):
                 print(f'discord rpc: {e}', file=sys.stderr)
                 self.discord = None
 
+        if not audio_only and not self.buffering:
+            self._start_recognition()
+
+        self._set_state(EngineState.STARTING)
+        self._watchdog_thread = threading.Thread(
+            target=self._capture_loop, args=(stop_event, wake), daemon=True, name='audio-capture')
+        self._watchdog_thread.start()
+        return True
+
+    def _start_recognition(self):
+        sched = self._sched = _SttScheduler(self._run_batch, self._run, self.history.session_id, self.vad)
+        sched.start()
         self._vad_thread = threading.Thread(
-            target=self._vad_loop, args=(q, sched, stop_event),
+            target=self._vad_loop, args=(self._audio_q, sched, self._stop_event),
             daemon=True, name='vad')
         self._vad_thread.start()
 
-        self._open_available_streams()
+    def _on_bundle_ready(self, token, success):
+        # This slot runs on the owner thread, never inside a native audio callback.
+        if token is not self._stop_event or not self.buffering:
+            return
+        self.buffering = False
+        finish, self.finishing_start = self.finishing_start, False
+        if success:
+            self._start_recognition()
+        elif finish:
+            history.mark_finishing(self.history.session_id, False)
+        if not success or finish:
+            self.stop()
+            if not success:
+                self._set_state(EngineState.ERROR)
+        else:
+            self.state_changed.emit(self._state)
 
-        self._watchdog_thread = threading.Thread(
-            target=self._watchdog_loop, args=(stop_event,), daemon=True, name='watchdog')
-        self._watchdog_thread.start()
+    def _on_connections(self, token, active):
+        if token is not self._stop_event or token.is_set():
+            return
+        self.connected = active
+        if active and self.state == EngineState.STARTING:
+            self._on_capture_ready(token)
+        elif not active and self.state == EngineState.RUNNING:
+            self._set_state(EngineState.STARTING)
+        else:
+            self.state_changed.emit(self._state)
 
-        self._set_state(EngineState.RUNNING)
-        self.status_message.emit('Слушаю')
+    def _on_capture_ready(self, stop_event):
+        if stop_event is self._stop_event and not stop_event.is_set() \
+                and self._state == EngineState.STARTING:
+            self._set_state(EngineState.RUNNING)
+            self.status_message.emit('Слушаю' if not self._audio_only else 'Пишу звук')
+
+    def _on_capture_failed(self, stop_event, message):
+        if stop_event is self._stop_event and not stop_event.is_set():
+            self.stop()
+            self.error_occurred.emit(message)
 
     def stop(self):
-        if self._state != EngineState.RUNNING:
+        if self._state not in (EngineState.STARTING, EngineState.RUNNING):
             return
         # Всё, что нужно очистке, забираем в локальные переменные:
         # быстрый повторный старт создаст новые объекты, и очистка
         # старого запуска не должна их задеть.
         stop_event = self._stop_event
-        stop_event.set()
-        run, self._run = self._run, self._run + 1
-        if self._tr is not None:
-            self._tr.submit(('end', run))
+        # A callback accepted before Stop must reach both the recorder and VAD
+        # before the end marker. No device or ASR call runs under this lock.
+        with self._input_gate:
+            stop_event.set()
+        self._capture_wake.set()
+        if self.buffering:
+            # Stop capture immediately. Keep this queue and session until the
+            # outstanding load can flush the final words, even on window close.
+            if self.finishing_start:
+                return
+            if self.history.enabled and not self._audio_q.empty():
+                self.finishing_start = True
+                history.mark_finishing(self.history.session_id, True)
+                self._set_state(EngineState.STARTING)
+                self.state_changed.emit(self._state)
+                return
+            with self._model_gate:
+                self.buffering = False
+        self.connected = frozenset()
+        sched = self._sched
+        drain = bool(sched and sched.sid and self.history.enabled and self.stt is not None)
+        finished = threading.Event()
+        if sched is not None:
+            with self._model_gate:
+                self._ending_runs.add(finished)
+        if drain:
+            history.mark_finishing(sched.sid, True)
+            sched.begin_drain(self.stt, self._tr)
+        elif not self._audio_only and self._tr is not None:
+            self._tr.submit(('end', self._run))
+        self._run += 1
         q, self._audio_q = self._audio_q, None
-        sched, self._sched = self._sched, None
+        self._sched = None
         discord, self.discord = self.discord, None
         vad_thread, self._vad_thread = self._vad_thread, None
         self._watchdog_thread = None
-        with self._streams_lock:
-            streams, self._streams = self._streams, []
-        if sched is not None:
+        if sched is not None and not drain:
             sched.stop()
+        rec, self._audio_recorder = self._audio_recorder, None
+        if rec is not None:
+            self._audio_finishing[:] = [old for old in self._audio_finishing if not old.wait(0)]
+            self._audio_finishing.append(rec)
+            rec.close()
         self.history.end()
         self._bot_streams = {}
         self._levels.clear()
 
+        if q is not None:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass  # the VAD loop also exits on an empty queue + stop_event
+        overlay.push_clear()
+
         def _cleanup():
-            if discord is not None:
+            # No more input can enter this session. Keep the ASR and writer alive
+            # just long enough to finish accepted audio, even when the app exits.
+            try:
+                if vad_thread is not None:
+                    vad_thread.join()
+                if drain:
+                    sched.finish_drain()
+                elif sched is not None:
+                    sched._thread.join()
+            finally:
+                if drain:
+                    history.mark_finishing(sched.sid, False)
+                finished.set()
+                with self._model_gate:
+                    self._ending_runs.discard(finished)
+
+        threading.Thread(target=_cleanup, daemon=not drain, name='stop-cleanup').start()
+        if discord is not None:
+            def disconnect():
                 try:
                     discord.stop()
                 except Exception:
                     pass
-            for s in streams:
-                try:
-                    s.stop()
-                    s.close()
-                except Exception:
-                    pass
-            if q is not None:
-                try:
-                    q.put_nowait(None)
-                except queue.Full:
-                    pass
-            if vad_thread is not None:
-                vad_thread.join(timeout=1.0)
-            overlay.push_clear()
-
-        threading.Thread(target=_cleanup, daemon=True, name='stop-cleanup').start()
-        self._set_state(EngineState.READY)
+            threading.Thread(target=disconnect, daemon=True, name='stop-discord').start()
+        self._audio_only = False
+        with self._model_gate:
+            self._set_state(EngineState.LOADING if self._load_ticket is not None else
+                            EngineState.READY if self.stt is not None else EngineState.IDLE)
         self.status_message.emit('Остановлено')
 
     # ---------- Discord-бот ----------
@@ -1024,6 +1316,7 @@ class TranscriberEngine(QObject):
     def set_bot_in_voice(self, in_voice: bool):
         """Бот в голосовом канале: захват процесса Discord дублировал бы его."""
         self._bot_in_voice = bool(in_voice)
+        self._capture_wake.set()
 
     def bot_audio(self, user_id: str, name: str, pcm48: np.ndarray):
         """Звук одного участника: float32, моно, 48 кГц."""
@@ -1046,148 +1339,179 @@ class TranscriberEngine(QObject):
 
     # ---------- потоки звука ----------
 
-    def _open_available_streams(self):
-        mic_ids = {m.id for m in audio_source.list_microphones()}
-        sys_ids = {s.id for s in audio_source.list_system_audio()}
+    def _source_id(self, kind: str) -> Optional[str]:
+        return self._mic_selection[0] if kind == 'mic' else self._sys_source_id
 
-        if self._sys_source_id and self._sys_source_id in sys_ids:
-            try:
-                self._open_stream('mon')
-            except Exception as e:
-                self.error_occurred.emit(f'Системный звук: {e}')
+    def _capture_selection(self, kind):
+        return self._mic_selection if kind == 'mic' else (self._sys_source_id, None)
 
-        if self._mic_source_id and self._mic_source_id in mic_ids:
-            try:
-                self._open_stream('mic')
-            except Exception as e:
-                self.error_occurred.emit(f'Микрофон: {e}')
-
-    def _open_stream(self, kind: str):
-        if kind == 'mic':
-            stream = audio_source.open_microphone(
-                self._mic_source_id, SAMPLE_RATE, BLOCK_SIZE, self._make_callback('mic'))
-        else:
-            stream = audio_source.open_system_audio(
-                self._sys_source_id, SAMPLE_RATE, BLOCK_SIZE, self._make_callback('mon'))
-        stream._vt_kind = kind
-        stream.start()
-        self._register_stream(stream)
-
-    def _register_stream(self, stream) -> bool:
-        with self._streams_lock:
-            if not self._stop_event.is_set():
-                self._streams.append(stream)
-                return True
-        try:
-            stream.stop()
-            stream.close()
-        except Exception:
-            pass
-        return False
-
-    def change_microphone(self, new_id: Optional[str]):
-        self._mic_source_id = new_id
-        if self._state == EngineState.RUNNING:
-            self._reopen_kind('mic')
+    def change_microphone(self, new_id: Optional[str], *, name: Optional[str] = None):
+        self._mic_selection = (new_id, name)
+        self._capture_wake.set()
 
     def change_system_audio(self, new_id: Optional[str]):
         self._sys_source_id = new_id
-        if self._state == EngineState.RUNNING:
-            self._reopen_kind('mon')
+        self._capture_wake.set()
 
-    def _reopen_kind(self, kind: str):
-        with self._streams_lock:
-            to_close = [s for s in self._streams if getattr(s, '_vt_kind', None) == kind]
-            self._streams = [s for s in self._streams
-                             if getattr(s, '_vt_kind', None) != kind]
-        for s in to_close:
+    @staticmethod
+    def _close_stream(stream):
+        for operation in (stream.stop, stream.close):
             try:
-                s.stop()
-                s.close()
+                operation()
             except Exception:
                 pass
 
-        new_id = self._mic_source_id if kind == 'mic' else self._sys_source_id
-        if not new_id:
-            return
+    def _open_stream(self, kind, selection, stop_event):
+        source_id, _name = selection
+        open_source = audio_source.open_microphone if kind == 'mic' else audio_source.open_system_audio
+        stream = open_source(source_id, SAMPLE_RATE, BLOCK_SIZE,
+                             self._make_callback(kind, stop_event, selection))
         try:
-            if kind == 'mic':
-                ids = {m.id for m in audio_source.list_microphones()}
-            else:
-                ids = {s.id for s in audio_source.list_system_audio()}
-            if new_id not in ids:
-                return  # подхватит watchdog
-            self._open_stream(kind)
-        except Exception as e:
-            self.error_occurred.emit(f'Переключение источника: {e}')
+            if not stop_event.is_set() and self._capture_selection(kind) == selection:
+                stream.start()
+                if not stop_event.is_set() and self._capture_selection(kind) == selection:
+                    return stream
+        except Exception:
+            self._close_stream(stream)
+            raise
+        self._close_stream(stream)
+        return None
 
-    def _watchdog_loop(self, stop_event: threading.Event):
-        """Раз в несколько секунд дооткрывает источники, которых не было при старте."""
-        def have_stream(kind):
-            with self._streams_lock:
-                return any(getattr(s, '_vt_kind', None) == kind for s in self._streams)
-
-        reported = {'mon': None, 'mic': None}
-        names = {'mon': 'Системный звук', 'mic': 'Микрофон'}
-
-        while not stop_event.is_set():
+    def _capture_loop(self, stop_event, wake):
+        with self._capture_lock:
+            if stop_event.is_set():
+                return
             try:
-                if self._sys_source_id and self._sys_source_id.startswith('app:'):
-                    try:
-                        audio_source.ensure_app_linked(self._sys_source_id[4:])
-                    except Exception:
-                        pass
+                with audio_source.audio_thread_context():
+                    self._watchdog_loop(stop_event, wake)
+            except Exception as e:
+                if not stop_event.is_set():
+                    self._capture_failed.emit(stop_event, f'Подключение звука: {e}')
 
-                ids = {
-                    'mon': {s.id for s in audio_source.list_system_audio()},
-                    'mic': {m.id for m in audio_source.list_microphones()},
-                }
-                for kind in ('mon', 'mic'):
-                    want = self._sys_source_id if kind == 'mon' else self._mic_source_id
-                    if not want or have_stream(kind) or want not in ids[kind]:
+    def _watchdog_loop(self, stop_event, wake):
+        """Open the selected sources immediately and reconnect them if they change."""
+        streams = {}
+        reported = {}
+        names = {'mon': 'Системный звук', 'mic': 'Микрофон'}
+        initial = True
+        previous = None
+        retries = 0
+        try:
+            while not stop_event.is_set():
+                wake.clear()
+                pending = False
+                for kind in ('mic', 'mon'):
+                    if stop_event.is_set():
+                        return
+                    selection = self._capture_selection(kind)
+                    want, expected_name = selection
+                    if kind == 'mon' and want and want.startswith('app:'):
+                        # Keep PipeWire's mapping alive even while this stream is open.
+                        try:
+                            audio_source.ensure_app_linked(want[4:])
+                        except Exception:
+                            pass
+                    if kind in streams:
+                        old_selection, stream = streams[kind]
+                        if selection == old_selection:
+                            continue
+                        del streams[kind]
+                        self._close_stream(stream)
+                    if not want:
+                        reported.pop(kind, None)
                         continue
                     try:
-                        self._open_stream(kind)
-                        reported[kind] = None
-                        self.status_message.emit(f'{names[kind]} подключён')
+                        probe = audio_source.list_microphones if kind == 'mic' else audio_source.list_system_audio
+                        source = next((s for s in probe() if s.id == want), None)
+                        # A saved Windows device index can now name another microphone.
+                        # Wait for the UI to reconcile its name, never record the other device.
+                        named_mic = kind == 'mic' and expected_name is not None
+                        if source is None or (named_mic and (not expected_name or source.name != expected_name)):
+                            pending = True
+                            continue
+                        if stop_event.is_set() or self._capture_selection(kind) != selection:
+                            continue
+                        started = time.perf_counter()
+                        stream = self._open_stream(kind, selection, stop_event)
+                        logging.getLogger(__name__).info('Audio open (%s): %.0f ms', kind,
+                                                          (time.perf_counter() - started) * 1000)
+                        if stream is not None:
+                            streams[kind] = (selection, stream)
+                            reported.pop(kind, None)
+                            if not initial:
+                                self.status_message.emit(f'{names[kind]} подключён')
                     except Exception as e:
+                        if stop_event.is_set() or self._capture_selection(kind) != selection:
+                            continue
+                        pending = True
                         msg = f'{names[kind]}: {e}'
-                        if reported[kind] != msg:
+                        if reported.get(kind) != msg:
                             reported[kind] = msg
                             self.error_occurred.emit(msg)
-            except Exception as e:
-                print(f'watchdog: {e}', file=sys.stderr)
-            stop_event.wait(LINK_CHECK_INTERVAL_S)
+                active = set(streams)
+                if self._bot_in_voice and not self._audio_only:
+                    active.add('bot')
+                if active != previous:
+                    previous = frozenset(active)
+                    self._connections.emit(stop_event, previous)
+                # Fast retries for a newly started application, then ease off.
+                retries = retries + 1 if pending else 0
+                retry = min(.25 * 2 ** min(3, retries - 1), 2.) if pending else LINK_CHECK_INTERVAL_S
+                initial = False
+                wake.wait(retry)
+        finally:
+            for _, stream in streams.values():
+                self._close_stream(stream)
 
-    def _make_callback(self, kind: str):
-        stop_event = self._stop_event
-
+    def _make_callback(self, kind: str, stop_event, selection):
+        selected_at_open, _name = selection
         def cb(indata, frames, time_info, status):
             if status:
                 print(f'[audio {kind}] {status}', file=sys.stderr)
-            if stop_event.is_set():
+            if stop_event.is_set() or self._capture_selection(kind) != selection:
                 return
             chunk = indata[:, 0] if indata.ndim > 1 else indata
             chunk = np.array(chunk, dtype=np.float32, copy=True)
-            if kind == 'mon' and self._bot_in_voice and self._sys_is_discord():
+            if not self._audio_only and kind == 'mon' and self._bot_in_voice and self._sys_is_discord():
                 # тот же звук уже идёт от бота по дорожкам участников
                 self._levels[kind] = (float(np.sqrt(np.mean(chunk * chunk))), time.monotonic())
                 return
             speaker = self.mic_speaker_name if kind == 'mic' else None
-            self._enqueue(kind, kind, speaker, chunk)
+            self._enqueue(kind, kind, speaker, chunk, selected_at_open, stop_event=stop_event)
 
         return cb
 
-    def _enqueue(self, key: str, kind: str, speaker: Optional[str], chunk: np.ndarray):
-        q = self._audio_q
-        if q is None:
+    def _enqueue(self, key: str, kind: str, speaker: Optional[str], chunk: np.ndarray,
+                 source_id=None, *, stop_event=None):
+        with self._input_gate:
+            if not self._stop_event.is_set():
+                self._accept_block(key, kind, speaker, chunk, source_id, stop_event)
+
+    def _accept_block(self, key, kind, speaker, chunk, source_id, stop_event):
+        q, rec = self._audio_q, self._audio_recorder
+        audio_only = self._audio_only
+        if (q is None and not audio_only) or (stop_event is not None and (stop_event.is_set()
+                or self._stop_event is not stop_event or self._source_id(kind) != source_id)):
             return
+        picked = self._source_id(kind) if kind in ('mic', 'mon') else None
+        selected = bool(picked and source_id == picked)
+        if audio_only and not selected:
+            return   # no fallback, no other processes, no Discord bridge feed
         t = time.monotonic()
         self._levels[key] = (float(np.sqrt(np.mean(chunk * chunk))), t)
+        if rec is not None and (audio_only or self.history.enabled):
+            if selected or (not audio_only and kind == 'bot' and key.startswith('dc:')):
+                rec.push(key if kind == 'bot' else f'{kind}:{source_id}', kind,
+                         speaker if kind != 'mon' else source_id, chunk, t)
+        if q is None:
+            return   # audio-only: no queue, scheduler, VAD or inference
         item = (key, kind, speaker, chunk, t)
         try:
             q.put_nowait(item)
         except queue.Full:
+            if self.buffering and not self._buffer_warned:
+                self._buffer_warned = True
+                self.error_occurred.emit('Долгая загрузка. Начало субтитров может быть пропущено.')
             try:
                 q.get_nowait()
             except queue.Empty:
@@ -1407,11 +1731,46 @@ class TranscriberEngine(QObject):
             return
 
         audios = [job.utt.audio(b0, job.upto) for job, b0, _ in work]
-        stt = self.stt
+        stt = self.stt if not sched.draining else sched.last_stt
+        if stt is None or sched.stopped:
+            return
         gpu = stt.gpu
         t0 = time.perf_counter()
         hyps = stt.recognize(audios)
         dt = time.perf_counter() - t0
+        if sched.stopped:
+            return
+        if not sched.draining and stt is self.stt:
+            self._record_inference(stt, gpu, audios, dt)
+        for (job, b0, end_s), hyp in zip(work, hyps):
+            if sched.draining and not job.final:
+                continue
+            u = job.utt
+            off = b0 * BLOCK_S
+            words = [Word(w.text, w.start + off, w.end + off) for w in hyp.words]
+            commit_before = u.tr.commit_t
+            u.tr.update(words, end_s, job.final, off)
+            if _DEBUG_STREAM:
+                print(f'~ {u.key}#{u.n} {"F" if job.final else "P"} [{off:.2f}-{end_s:.2f}] '
+                      f'commit {commit_before:.2f}->{u.tr.commit_t:.2f} '
+                      f'words: {len(words)} recognized, {len(u.tr.words)} committed, '
+                      f'{len(u.tr.draft)} draft')
+            if job.final and not u.tr.sentence_windows and FINAL_CTX_S > 0:
+                # A short final window is already the exact requested context.
+                if b0 == max(u.dropped, job.upto - int(FINAL_CTX_S / BLOCK_S)):
+                    u.tr.refine(words, off)
+                else:
+                    self._refine_final(u, job.upto, stt)
+            if not sched.draining:
+                self._resolve_speaker(u, end_s, job.final)
+            elif u.speaker is not None:
+                u.pieces[-1].speaker = u.speaker
+            if job.final:
+                u.done = True
+            self._emit(u, job.final)
+            self._trim(u)
+
+    def _record_inference(self, stt, gpu, audios, dt):
         metrics.add('infer', dt)
         if gpu and not stt.gpu:
             # видеокарту отобрали на ходу (сброс драйвера) - модель сама перешла
@@ -1425,39 +1784,18 @@ class TranscriberEngine(QObject):
         self._stt_last_end = now_pc
         # доля времени, которое поток распознавания занят (сглаженная)
         self._stt_load += 0.25 * (min(1.0, dt / span if span > 0 else 1.0) - self._stt_load)
-        rec = (sum(len(a) for a in audios) / SAMPLE_RATE, dt, len(work))
+        rec = (sum(len(a) for a in audios) / SAMPLE_RATE, dt, len(audios))
         self._stt_hist.append(rec)
         self._stt_hist_all.append(rec)
-        if sched.stopped:
-            return
 
-        for (job, b0, end_s), hyp in zip(work, hyps):
-            u = job.utt
-            off = b0 * BLOCK_S
-            words = [Word(w.text, w.start + off, w.end + off) for w in hyp.words]
-            commit_before = u.tr.commit_t
-            u.tr.update(words, end_s, job.final, off)
-            if _DEBUG_STREAM:
-                print(f'~ {u.key}#{u.n} {"F" if job.final else "P"} [{off:.2f}-{end_s:.2f}] '
-                      f'commit {commit_before:.2f}->{u.tr.commit_t:.2f} '
-                      f'words: {len(words)} recognized, {len(u.tr.words)} committed, '
-                      f'{len(u.tr.draft)} draft')
-            if job.final and not u.tr.sentence_windows and FINAL_CTX_S > 0:
-                self._refine_final(u, job.upto)
-            self._resolve_speaker(u, end_s, job.final)
-            if job.final:
-                u.done = True
-            self._emit(u, job.final)
-            self._trim(u)
-
-    def _refine_final(self, u: _Utt, upto: int):
+    def _refine_final(self, u: _Utt, upto: int, stt):
         """Конец закрытой фразы одним окном - пунктуация для подтверждённого (FINAL_CTX_S)."""
         b0 = max(u.dropped, upto - int(FINAL_CTX_S / BLOCK_S))
         audio = u.audio(b0, upto)
         if len(audio) < SAMPLE_RATE // 2:
             return
         try:
-            hyp = self.stt.recognize([audio])[0]
+            hyp = stt.recognize([audio])[0]
         except Exception as e:
             print(f'финал фразы: {e}', file=sys.stderr)
             return
@@ -1473,7 +1811,13 @@ class TranscriberEngine(QObject):
 
     def _emit(self, u: _Utt, final: bool):
         transcript = u.tr
-        worker = self._tr               # переводчик: один на весь проход, может смениться между проходами
+        session = u.session
+        live = session is None or (self._sched is session and not session.draining)
+        if not live and not session.draining:
+            return
+        # Never publish a previous run to a newly opened overlay or history file.
+        worker = self._tr if live else session.translator
+        sid = session.sid if session is not None else self.history.session_id
         for i, pc in enumerate(u.pieces):
             last = i == len(u.pieces) - 1
             end = len(transcript.words) if last else u.pieces[i + 1].first_word
@@ -1487,14 +1831,15 @@ class TranscriberEngine(QObject):
             had = i in u.sent
             u.sent[i] = msg
             if not done and not draft:
-                if had:
+                if had and live:
                     overlay.push_drop(u.key, u.seg(i))
                 continue
             # когда каждое слово кончилось в звуке - для замера задержки показа
             ends = [u.t0 + w.end for w in done_words]
             if draft:
                 ends += [u.t0 + w.end for w in transcript.shown_draft_words()]
-            overlay.push_text(u.key, u.seg(i), msg[0], done, draft, closed, ends)
+            if live:
+                overlay.push_text(u.key, u.seg(i), msg[0], done, draft, closed, ends)
             if worker is not None:
                 self._queue_translation(worker, u, i, pc, done_words, closed,
                                         transcript.shown_draft_words() if draft else [])
@@ -1502,10 +1847,9 @@ class TranscriberEngine(QObject):
                 started = time.time() - (time.monotonic() - (u.t0 + pc.start_s))
                 if worker is not None:
                     # в историю - вместе с переводом, когда он будет готов
-                    worker.submit(('close', u.run, u.key, u.seg(i), msg[0], done, started,
-                                   self.history.session_id))
+                    worker.submit(('close', u.run, u.key, u.seg(i), msg[0], done, started, sid))
                 else:
-                    self.history.add(u.key, msg[0], done, started)
+                    self.history.add(u.key, msg[0], done, started, sid=sid)
 
     @staticmethod
     def _queue_translation(tr, u: _Utt, i: int, pc: _Piece, words: list, closed: bool,
@@ -1578,7 +1922,7 @@ class TranscriberEngine(QObject):
         preroll_n = _blocks(PREROLL_MS)
         early_blocks = preroll_n + _blocks(EARLY_PARTIALS_S * 1000)
         pause_partial = _blocks(PAUSE_PARTIAL_MS)
-        vad = self.vad
+        vad = sched.vad
 
         sources: dict[str, _Source] = {}
         last_maintenance = time.monotonic()
@@ -1593,13 +1937,14 @@ class TranscriberEngine(QObject):
             u = _Utt(src.key, src.kind, src.n_utt, src.speaker,
                      t_audio - len(first_blocks) * BLOCK_S, self.draft_guard_s,
                      getattr(self.stt, 'sentence_windows', False))
-            u.run = self._run
+            u.run = sched.run
+            u.session = sched
             u.blocks = first_blocks
             u.probs = first_probs
             u.speech_blocks = sum(1 for p in first_probs if p >= VAD_OFF)
             u.since_partial = len(first_blocks)
             src.utt = u
-            if announce and src.kind == 'mon':
+            if announce and src.kind == 'mon' and self._sched is sched:
                 overlay.push_speaking(src.key, None, True)
 
         def finish(src: _Source, now: float, audio_stopped: bool = False,
@@ -1627,7 +1972,7 @@ class TranscriberEngine(QObject):
             else:
                 src.preroll = collections.deque(u.blocks[-preroll_n:], maxlen=preroll_n)
             src.utt = None
-            if announce and src.kind == 'mon':
+            if announce and src.kind == 'mon' and self._sched is sched:
                 overlay.push_speaking(src.key, None, False)
 
         def get_source(key: str, kind: str, speaker: Optional[str]) -> _Source:
@@ -1768,3 +2113,10 @@ class TranscriberEngine(QObject):
                 for s, (b, t_audio), p in zip(srcs, got, probs):
                     step(s, b, float(p), now, t_audio)
                 pending = {k: v for k, v in pending.items() if v}
+
+        # EOF is a real phrase boundary. Do not require 500–850 ms of *future*
+        # silence after the user has explicitly stopped the selected source.
+        if not sched.stopped:
+            for src in sources.values():
+                if src.utt is not None:
+                    finish(src, time.monotonic(), audio_stopped=True, announce=False)

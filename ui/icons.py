@@ -34,6 +34,8 @@ _P = {
     'check': '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
     'plus': '<path d="M12 5v14"/><path d="M5 12h14"/>',
     'minus': '<path d="M6 12h12"/>',
+    'search': '<circle cx="10.5" cy="10.5" r="6.8"/><path d="m15.5 15.5 5 5"/>',
+    'chevron-up': '<path d="m6 14.5 6-6 6 6"/>',
     'chevron-left': '<path d="M14.5 6 8.5 12l6 6"/>',
     'chevron-right': '<path d="M9.5 6l6 6-6 6"/>',
     'chevron-down': '<path d="M6 9.5l6 6 6-6"/>',
@@ -70,6 +72,10 @@ _P = {
     'align-center': '<path d="M4 6.5h16"/><path d="M7 12h10"/><path d="M5.5 17.5h13"/>',
     'droplet': '<path d="M12 3s6.5 6.6 6.5 11.5a6.5 6.5 0 0 1-13 0C5.5 9.6 12 3 12 3z"/>',
     'refresh': '<path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M20.5 3.5v5h-5"/>',
+    'audio-file': '<path d="M14 2.5H6.5a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V8z"/>'
+                  '<path d="M14 2.5V8h5.5M8.5 13.5v2M12 11.5v6M15.5 12.5v4"/>',
+    'pause': '<rect x="5.5" y="4" width="4.5" height="16" rx="1.6" fill="currentColor" stroke="none"/>'
+             '<rect x="14" y="4" width="4.5" height="16" rx="1.6" fill="currentColor" stroke="none"/>',
     'stop': '<rect x="6.5" y="6.5" width="11" height="11" rx="2.5" fill="currentColor"/>',
     'play': '<path d="M8 5.2v13.6a.8.8 0 0 0 1.2.7l10.4-6.8a.8.8 0 0 0 0-1.4L9.2 4.5A.8.8 0 0 0 8 5.2z" fill="currentColor"/>',
     'record': '<circle cx="12" cy="12" r="6" fill="currentColor"/>',

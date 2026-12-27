@@ -11,6 +11,7 @@ RED - только ошибки и удаление. Основа - графит
 from __future__ import annotations
 
 import math
+import sys
 from typing import Optional
 
 from PyQt6.QtGui import QColor, QFont, QFontDatabase
@@ -60,8 +61,9 @@ def init_fonts():
     global FONT_TEXT, FONT_DISPLAY
     FONT_TEXT = _pick_family('Segoe UI Variable Text', 'Segoe UI', 'Inter', 'Sans Serif')
     FONT_DISPLAY = _pick_family('Segoe UI Variable Display', 'Segoe UI', 'Inter', 'Sans Serif')
-    import overlay
-    overlay.FONT_DISPLAY = FONT_DISPLAY
+    overlay = sys.modules.get("overlay")
+    if overlay is not None:
+        overlay.FONT_DISPLAY = FONT_DISPLAY
 
 
 def font(size: float, weight: QFont.Weight = QFont.Weight.Normal,

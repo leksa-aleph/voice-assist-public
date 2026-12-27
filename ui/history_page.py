@@ -11,21 +11,29 @@
 """
 from __future__ import annotations
 
+import bisect
+from dataclasses import replace
 import datetime
 import os
+import threading
+import weakref
 import time
 from typing import Optional
 
-from PyQt6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QFont, QFontMetricsF, QGuiApplication, QLinearGradient, QPainter, QPen, QTextBlockFormat,
-    QTextCharFormat, QTextCursor,
+    QKeySequence, QShortcut, QTextCharFormat, QTextCursor, QTextDocument,
 )
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QScrollArea, QTextBrowser, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QScrollArea,
+                              QTextBrowser, QVBoxLayout, QWidget)
 
 import file_transcribe
 import history
+import improve
+import session_audio
 from ui import icons
+from ui.audio_controls import AudioAction, AudioFormatBox, Timeline, Versions, clock_text
 from ui.theme import (
     ACCENT, BG1, FG, FG_DIM, FG_FAINT, PRIMARY, font, mix, plural, qc, speaker_color, white,
 )
@@ -123,7 +131,8 @@ class SessionRow(AWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(qc(PRIMARY, 0.14))
             p.drawEllipse(c, 19, 19)
-            icons.draw(p, 'waves', QRectF(c.x() - 9, c.y() - 9, 18, 18), qc(PRIMARY), stroke=2.0)
+            glyph = 'waves' if self.live or self.s.audio_duration is not None else 'captions'
+            icons.draw(p, glyph, QRectF(c.x() - 9, c.y() - 9, 18, 18), qc(PRIMARY), stroke=2.0)
         elif len(names) == 1:
             paint_avatar(p, c, 19, names[0])
         else:
@@ -184,13 +193,18 @@ class SessionRow(AWidget):
                    elide(title, f1, w1))
 
         f2 = font(12.5)
-        sub = _duration(self.s.duration)
+        sub = (clock_text(round(self.s.audio_duration * 1000)) if self.s.audio_duration is not None
+               else _duration(self.s.duration))
         if self._named:
             sub += '  ·  ' + ', '.join(self._named)
         p.setFont(f2)
         p.setPen(qc(FG_DIM))
-        w2 = right - x - 20
-        p.drawText(QRectF(x, 33, w2, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        sub_x = x
+        if self.s.audio_duration is not None:
+            icons.draw(p, 'headphones', QRectF(x, 36, 14, 14), PRIMARY, stroke=2.0)
+            sub_x += 19
+        w2 = right - sub_x - 20
+        p.drawText(QRectF(sub_x, 33, w2, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    elide(sub, f2, w2))
         icons.draw(p, 'chevron-right', QRectF(right - 13, 36, 14, 14), mix(FG_FAINT, FG_DIM, h))
         p.end()
@@ -303,6 +317,7 @@ class Transcript(QTextBrowser):
         super().__init__(parent)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setOpenLinks(False)
+        self.audio_base = None
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setStyleSheet(
             f'QTextBrowser {{ background: transparent; border: none; color: {FG};'
@@ -328,6 +343,9 @@ class Transcript(QTextBrowser):
         self.avatars = avatars
         self._gutter = GUTTER if avatars else 0
         self._meta: list[tuple[str, int, int]] = []    # заголовки: (кто, начало времени, длина)
+        self._times = []
+        self._phrase_ends = []
+        self._active = -1
         self._group = history.Grouper()
         self._after_tr = False
         self._empty = True
@@ -347,7 +365,7 @@ class Transcript(QTextBrowser):
         cur.beginEditBlock()
         n = 0
         for ln in lines:
-            text = (ln.get('text') or '').strip()
+            text = improve.clean_display((ln.get('text') or '').strip())
             if not text:
                 continue
             who = ln.get('who') or '?'
@@ -369,6 +387,9 @@ class Transcript(QTextBrowser):
                 self._para(cur, top=2)
                 cur.insertText(tr, self._f_tr)
                 self._after_tr = True
+            if self.audio_base is not None:
+                ms = max(0, round((t - self.audio_base) * 1000))
+                self._phrase_ends.append((cur.position(), ms))
             n += 1
         cur.endEditBlock()
         self.phrases += n
@@ -401,10 +422,32 @@ class Transcript(QTextBrowser):
             nf.setForeground(qc(speaker_color(who)))
             cur.insertText(who, nf)
             cur.insertText(' ', nf)
-            off = len(who) + 1
-        cur.insertText(stamp, self._f_time)
+            off = cur.positionInBlock()
+        tf = QTextCharFormat(self._f_time)
+        if self.audio_base is not None:
+            ms = max(0, round((t-self.audio_base)*1000))
+            tf.setAnchor(True)
+            tf.setForeground(qc(PRIMARY))
+            tf.setToolTip('Слушать с ' + clock_text(ms))
+            tf.setAnchorHref(f'voice-seek:{ms}')
+            bisect.insort(self._times, (ms, len(self._meta)))
+        cur.insertText(stamp, tf)
         cur.block().setUserState(len(self._meta))
         self._meta.append((who, off, len(stamp)))
+
+    def time_at(self, pos):
+        i = bisect.bisect_right(self._phrase_ends, (pos, float('inf')))
+        if i < len(self._phrase_ends):
+            return self._phrase_ends[i][1]
+        return None
+
+    def playhead(self, ms):
+        """Follow the active timestamp visually, never move the reader's scroll position."""
+        n = -1 if ms is None else bisect.bisect_right(self._times, (ms, len(self._meta))) - 1
+        active = self._times[n][1] if n >= 0 else -1
+        if self._active != active:
+            self._active = active
+            self.viewport().update()
 
     def scrollContentsBy(self, dx, dy):
         # без сдвига картинки: края с затуханием стоят на месте, текст едет под ними
@@ -453,7 +496,10 @@ class Transcript(QTextBrowser):
                 x0 = pos.x() + _x(line.cursorToX(off))
                 x1 = pos.x() + _x(line.cursorToX(off + n))
                 cy = base - self._time_cap / 2
-                p.setBrush(white(0.06))
+                live = idx == self._active
+                p.setBrush(qc(PRIMARY, .25 if live else .11) if self.audio_base is not None
+                           else white(.06))
+                p.setPen(QPen(qc(PRIMARY, .7), 1) if live else Qt.PenStyle.NoPen)
                 p.drawRoundedRect(QRectF(x0 - PILL_PAD, cy - 9, x1 - x0 + 2 * PILL_PAD, 18), 9, 9)
                 if self.avatars:
                     paint_avatar(p, QPointF(pos.x() + AVATAR_R, ltop + AVATAR_R - 2), AVATAR_R, who)
@@ -555,6 +601,16 @@ class TranscriptView(QWidget):
         self._follow = False
         self._base = None
         self.live = False
+        self._shown_improved = False
+        self._shown_job = None
+        self._playback_path = None
+        self.player = None
+        self._output = None
+        self._pending_seek = None
+        self._play_after_seek = False
+        self._track_path = None
+        self._improved_stamp = None
+        self._improved_lines = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 2, 12, 10)
         lay.setSpacing(8)
@@ -568,22 +624,120 @@ class TranscriptView(QWidget):
         self.dot.hide()
         head.addWidget(self.dot)
         self.title = TextField('', '', size=15)
-        self.title.setToolTip('Название - можно изменить')
+        self.title.setToolTip('Изменить название записи')
+        self.title.setAccessibleName('Название записи')
+        self.title.setStyleSheet(self.title.styleSheet() + f'QLineEdit {{ placeholder-text-color: {FG}; }}')
         self.title.editingFinished.connect(self._rename)
         head.addWidget(self.title, 1)
-        self.copy = IconButton('copy', 36, 17, tooltip='Скопировать текст')
+        self.search = IconButton('search', 32, 17, tooltip='Найти в записи  ·  Ctrl+F')
+        self.search.clicked.connect(self._toggle_search)
+        head.addWidget(self.search)
+        self.copy = IconButton('copy', 32, 17, tooltip='Скопировать текст')
         self.copy.clicked.connect(self._copy)
         head.addWidget(self.copy)
-        self.trash = IconButton('trash', 36, 17, tooltip='Удалить')
+        self.trash = IconButton('trash', 32, 17, tooltip='Удалить')
         self.trash.danger = True
         self.trash.clicked.connect(self._delete)
         head.addWidget(self.trash)
+        self.cancel_file = IconButton('x', 32, 17, tooltip='Остановить расшифровку файла')
+        self.cancel_file.clicked.connect(self._cancel_file)
+        self.cancel_file.hide()
+        head.addWidget(self.cancel_file)
         lay.addLayout(head)
+
+        self.tools = QWidget()
+        ctl = QHBoxLayout(self.tools)
+        ctl.setContentsMargins(2, 0, 2, 0)
+        ctl.setSpacing(6)
+        self.versions = Versions()
+        self.versions.selected.connect(self._select_version)
+        ctl.addWidget(self.versions)
+        ctl.addStretch(1)
+        self.run_improve = AudioAction('Улучшить', 'sparkles', tone='tint',
+                                       hint='Повторно распознать речь и разделить голоса')
+        self.run_improve.setFixedWidth(124)
+        self.run_improve.clicked.connect(self._improve)
+        ctl.addWidget(self.run_improve)
+        lay.addWidget(self.tools)
+        self.work_state = QLabel()
+        self.work_state.setTextFormat(Qt.TextFormat.PlainText)
+        self.work_state.setWordWrap(True)
+        self.work_state.setStyleSheet(f'color: {FG_DIM}; padding: 0px 6px;')
+        lay.addWidget(self.work_state)
+
+        self.player_row = Surface(16)
+        play = QHBoxLayout(self.player_row)
+        play.setContentsMargins(12, 7, 10, 7)
+        play.setSpacing(4)
+        self.play = AudioAction('', 'play', tone='play', size=40, hint='Слушать')
+        self.play.setFixedWidth(40)
+        self.play.clicked.connect(self._toggle_play)
+        play.addWidget(self.play)
+        play.addSpacing(6)
+        self.timeline = Timeline()
+        self.timeline.seek.connect(self._slider_seek)
+        play.addWidget(self.timeline, 1)
+        play.addSpacing(3)
+        self.back10 = AudioAction('', 'back10', tone='flat', size=32, hint='Назад на 10 секунд')
+        self.ahead10 = AudioAction('', 'ahead10', tone='flat', size=32, hint='Вперёд на 10 секунд')
+        for button, delta in ((self.back10, -10000), (self.ahead10, 10000)):
+            button.setFixedWidth(32)
+            button.clicked.connect(lambda _checked=False, delta=delta:
+                                   self._slider_seek(self.timeline.value() + delta))
+            play.addWidget(button)
+        lay.addWidget(self.player_row)
+        self.tools.hide()
+        self.work_state.hide()
+        self.player_row.hide()
+
+        self.find_bar = Surface(14)
+        line = QHBoxLayout(self.find_bar)
+        line.setContentsMargins(12, 2, 5, 2)
+        line.setSpacing(2)
+        self.query = TextField('', 'Найти в расшифровке', size=13)
+        self.query.setAccessibleName('Найти в расшифровке')
+        self.query.setMinimumWidth(70)
+        line.addWidget(self.query, 1)
+        self.not_found = QLabel('Нет совпадений')
+        self.not_found.setStyleSheet(f'color:{FG_DIM}; background: transparent;')
+        self.not_found.hide()
+        line.addWidget(self.not_found)
+        self.play_match = AudioAction('', 'play', size=30, tone='tint',
+                                      hint='Слушать с найденной фразы  ·  Ctrl+Enter')
+        self.prev_match = AudioAction('', 'chevron-up', size=30, tone='flat', hint='Назад  ·  Shift+Enter')
+        self.next_match = AudioAction('', 'chevron-down', size=30, tone='flat', hint='Дальше  ·  Enter')
+        self.close_find = AudioAction('', 'x', size=30, tone='flat', hint='Закрыть поиск  ·  Esc')
+        for b in (self.play_match, self.prev_match, self.next_match, self.close_find):
+            b.setFixedWidth(30)
+            line.addWidget(b)
+        self.find_bar.hide()
+        lay.addWidget(self.find_bar)
+        self._match_time = None
+        self._find_timer = QTimer(self)
+        self._find_timer.setSingleShot(True)
+        self._find_timer.timeout.connect(lambda: self._find(restart=True))
+        self.query.textChanged.connect(self._queue_find)
+        self.prev_match.clicked.connect(lambda: self._find(backward=True))
+        self.next_match.clicked.connect(lambda: self._find())
+        self.play_match.clicked.connect(self._listen_match)
+        self.close_find.clicked.connect(self._hide_search)
+        for key, target, action in (
+                (QKeySequence.StandardKey.Find, self, self._open_search),
+                ('Escape', self.find_bar, self._hide_search),
+                ('Return', self.query, self._find), ('Enter', self.query, self._find),
+                ('Shift+Return', self.query, lambda: self._find(backward=True)),
+                ('Ctrl+Return', self.query, self._listen_match),
+                ('Ctrl+Enter', self.query, self._listen_match)):
+            shortcut = QShortcut(QKeySequence(key), target)
+            shortcut.setContext(Qt.ShortcutContext.WidgetShortcut if target is self.query
+                                else Qt.ShortcutContext.WindowShortcut)
+            shortcut.activated.connect(action)
 
         self.card = Surface(16)
         cl = QVBoxLayout(self.card)
         cl.setContentsMargins(1, 4, 3, 4)
         self.text = Transcript()
+        self.text.anchorClicked.connect(self._seek_link)
         cl.addWidget(self.text)
         lay.addWidget(self.card, 1)
 
@@ -614,17 +768,100 @@ class TranscriptView(QWidget):
 
     def _place_jump(self):
         g = self.card.geometry()
-        self.jump.move(g.center().x() - self.jump.width() // 2, g.bottom() - self.jump.height() - 6)
+        self.jump.move(g.right() - self.jump.width() - 6, g.bottom() - self.jump.height() - 6)
+
+    # ---------- поиск в открытой расшифровке ----------
+
+    def _toggle_search(self):
+        if self.find_bar.isHidden():
+            self._open_search()
+        else:
+            self._hide_search()
+
+    def _open_search(self):
+        self._scroll_anim.stop()
+        self.find_bar.show()
+        self.search.set_on(True)
+        self.query.setFocus()
+        self.query.selectAll()
+        if not self.query.text():
+            self._queue_find()
+
+    def _hide_search(self):
+        self.find_bar.hide()
+        self.search.set_on(False)
+        self.query.clear()
+        self._find_timer.stop()
+        self._match_time = None
+        self.not_found.hide()
+        cur = self.text.textCursor()
+        if cur.hasSelection():
+            cur.clearSelection()
+            self.text.setTextCursor(cur)
+
+    def _queue_find(self):
+        self._match_time = None
+        self.not_found.hide()
+        self.play_match.setVisible(self._track_path is not None)
+        for b in (self.play_match, self.prev_match, self.next_match):
+            b.setEnabled(False)
+        if not self.find_bar.isHidden():
+            self._find_timer.start(115)
+
+    def _find(self, backward=False, restart=False):
+        if self.find_bar.isHidden():
+            return
+        restart = restart or self._find_timer.isActive()
+        self._find_timer.stop()
+        q = self.query.text().strip()
+        doc = self.text.document()
+        c = self.text.textCursor()
+        flags = QTextDocument.FindFlag.FindBackward if backward else QTextDocument.FindFlag(0)
+        origin = doc.characterCount()-1 if backward else 0
+        start = c.selectionStart() if backward else c.selectionEnd()
+        hit = doc.find(q, origin if restart else start, flags) if q else QTextCursor()
+        if q and hit.isNull() and not restart:
+            hit = doc.find(q, origin, flags)
+        ok = not hit.isNull()
+        self._match_time = self.text.time_at(hit.selectionStart()) if ok else None
+        self.not_found.setVisible(bool(q) and not ok)
+        self.play_match.setEnabled(self._match_time is not None)
+        self.next_match.setEnabled(ok)
+        self.prev_match.setEnabled(ok)
+        if ok:
+            self._follow = False
+            self.text.setTextCursor(hit)
+            self.text.ensureCursorVisible()
+        elif c.hasSelection():
+            c.clearSelection()
+            self.text.setTextCursor(c)
+
+    def _listen_match(self):
+        if self._find_timer.isActive():
+            self._find(restart=True)
+        if self._match_time is not None:
+            self._seek_link(QUrl(f'voice-seek:{self._match_time}'))
 
     # ---------- данные ----------
 
     def _path(self):
         return history.history_dir() / f'{self.sid}.jsonl'
 
-    def open(self, sid: str, live: bool = False):
+    def open(self, sid: str, live: bool = False, session=None):
+        self._stop_playback()
+        self._hide_search()
         self.sid = sid
+        self._shown_improved = False
+        self._shown_job = None
+        self._improved_stamp = None
+        self._improved_lines = None
+        self._offset = 0
         self._reset_trash()
-        s = next((x for x in history.list_sessions() if x.id == sid), None)
+        file_job = history.jobs.get(sid)
+        s = (history.Session(sid, self._path(), title=file_job.path.name,
+                             file=True, base=file_job.base) if file_job else
+             session if session is not None else
+             next((x for x in history.list_sessions() if x.id == sid), None))
         lt = time.localtime(s.started if s else time.time())
         default = f'{lt.tm_mday} {MONTHS[lt.tm_mon - 1]}, {time.strftime("%H:%M", lt)}'
         self.title.setPlaceholderText(default)
@@ -633,6 +870,7 @@ class TranscriptView(QWidget):
         self.set_live(live)
         self._unseen = 0
         self.jump.show_it(False)
+        self._sync_audio(opening=True)
         self._load_all()
         # идущий сеанс открывается на последних фразах, прошлый - с начала
         self._follow = live
@@ -641,18 +879,225 @@ class TranscriptView(QWidget):
         self._update_jump()
 
     def _load_all(self):
-        lines, self._offset = history.read_from(self._path(), 0)
+        if self._shown_improved:
+            lines = self._improved_lines or []
+        else:
+            lines, self._offset = history.read_from(self._path(), 0)
         self.text.reset(any((ln.get('who') or '?') != '?' for ln in lines), self._base)
         self.text.append_lines(lines)
         self.text.park_cursor()
+        if not self.find_bar.isHidden():
+            self._queue_find()
 
     def set_live(self, live: bool):
         self.live = live
         self.dot.setVisible(live)
 
+    def _sync_audio(self, opening=False):
+        if not self.sid:
+            return
+        saved = session_audio.manifest(self.sid)
+        previous_base = self.text.audio_base
+        self.text.audio_base = saved['base'] if saved else None
+        if previous_base is None and self.text.audio_base is not None and self._offset:
+            self._load_all()
+        self.tools.setVisible(bool(saved))
+        self.player_row.setVisible(bool(saved))
+        job = improve.JOBS.get(self.sid)
+        if saved:
+            folder = session_audio.asset_dir(self.sid)
+            path = folder / saved.get('playback', 'playback.wav')
+            if path != self._track_path:
+                self._track_path = path
+                duration = round(saved.get('duration', 0) * 1000)
+                self.timeline.set_track(path, duration)
+            # Do not parse a long improved transcript on every one-second UI tick.
+            try:
+                stat = (folder / 'improved.json').stat()
+                stamp = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                stamp = None
+            new_result = bool(job and job.finished and not job.error and self._shown_job is not job)
+            if stamp != self._improved_stamp or new_result:
+                self._improved_stamp = stamp
+                self._improved_lines = improve.read(self.sid) if stamp else None
+                if self._shown_improved and not self._improved_lines:
+                    self._shown_improved = False
+                    self._load_all()
+        elif self._track_path:
+            self._stop_playback()
+        available = bool(self._improved_lines)
+        self.versions.sync(available, self._shown_improved)
+        self.run_improve.setText('Повторить' if available else 'Улучшить')
+        self.run_improve.glyph = 'refresh' if available else 'sparkles'
+        busy = any(not j.finished for j in improve.JOBS.values())
+        page = self.parentWidget()
+        audio_only = getattr(getattr(page, 'win', None), 'audio_only_active', False)
+        self.run_improve.setEnabled(bool(saved) and not audio_only and not self.live
+                                    and not busy and not history.is_finishing(self.sid))
+        if job and job.finished and self._shown_job is not job:
+            self._shown_job = job
+            if not job.error and available and not opening:
+                self._select_version(True, force=True)
+        message = job.status if job and (job.error or not job.finished) else ''
+        if session_audio.is_recording(self.sid):
+            message = 'Аудио сохраняется' if self.live else 'Подготавливаю запись…'
+        elif history.is_finishing(self.sid):
+            message = 'Дописываю последнюю фразу…'
+        elif saved and saved.get('dropped') and not message:
+            message = 'Часть звука не записалась'
+        file_job = history.jobs.get(self.sid)
+        if file_job is not None and hasattr(page, '_file_message'):
+            message = page._file_message(file_job)
+        else:
+            result_sid, result_message = getattr(page, '_file_result', (None, ''))
+            if self.sid == result_sid:
+                message = result_message or message
+        self.cancel_file.setVisible(file_job is not None)
+        self.cancel_file.setEnabled(self.sid not in getattr(page, '_cancelled', ()))
+        self.trash.setVisible(file_job is None)
+        self.work_state.setText(message)
+        self.work_state.setVisible(bool(message))
+
+    def _select_version(self, improved, force=False):
+        if not self.sid or (improved and not self._improved_lines):
+            return
+        if self._shown_improved == improved and not force:
+            return
+        bar = self.text.verticalScrollBar()
+        offset = bar.value() / max(1, bar.maximum())
+        self._shown_improved = improved
+        self.versions.sync(bool(self._improved_lines), improved)
+        self._load_all()
+        bar.setValue(round(offset * bar.maximum()))
+        self.text.playhead(self.timeline.value() if self.player else None)
+
+    def _improve(self):
+        page = self.parentWidget()
+        win = page.win
+        if (getattr(win, 'audio_only_active', False) or win.engine.state.name in ('STARTING', 'RUNNING')
+                or history.jobs or history.is_finishing(self.sid)):
+            win.toast('Сначала остановите запись или обработку файла', 'info')
+            return
+        try:
+            improve.start(self.sid, win.config.use_gpu, win.config.english)
+        except (OSError, RuntimeError, ValueError) as exc:
+            win.toast(str(exc), 'warn')
+        self._sync_audio()
+
+    def _ensure_player(self):
+        path = session_audio.playback_path(self.sid) if self.sid else None
+        if path is None:
+            return False
+        try:
+            from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+        except ImportError:
+            self.parentWidget().win.toast('В этой сборке нет модуля плеера', 'warn')
+            return False
+        if self.player is None:
+            self._output = QAudioOutput(self)
+            self.player = QMediaPlayer(self)
+            self.player.setAudioOutput(self._output)
+            self.player.positionChanged.connect(self._position)
+            self.player.durationChanged.connect(self._duration_changed)
+            self.player.playbackStateChanged.connect(self._play_state)
+            self.player.errorOccurred.connect(lambda _e, message: self.parentWidget().win.toast(
+                f'Не получилось открыть аудио: {message}', 'warn'))
+            self.player.seekableChanged.connect(self._on_seekable)
+            self.player.mediaStatusChanged.connect(self._media_status)
+        if path != self._playback_path:
+            self._playback_path = path
+            self.player.setSource(QUrl.fromLocalFile(str(path)))
+        return True
+
+    def _duration_changed(self, ms):
+        if ms > 0:
+            self.timeline.setMaximum(ms)
+
+    def _play_state(self, state):
+        playing = state.name == 'PlayingState'
+        title = 'Пауза' if playing else 'Слушать'
+        self.play.glyph = 'pause' if playing else 'play'
+        self.play.setAccessibleName(title)
+        self.play.setToolTip(title)
+        self.play.update()
+
+    def _position(self, ms):
+        if not self.timeline.isSliderDown() and self._pending_seek is None:
+            self.timeline.setValue(ms)
+            self.text.playhead(ms if self._track_path else None)
+
+    def _slider_seek(self, ms):
+        if not self._ensure_player():
+            return
+        ms = max(0, min(self.timeline.maximum(), ms))
+        self.timeline.setValue(ms)
+        self.text.playhead(ms)
+        self._pending_seek = ms
+        self._apply_pending_seek()
+
+    def _media_status(self, status):
+        if status.name == 'InvalidMedia':
+            self._pending_seek = None
+            self._play_after_seek = False
+        elif self._pending_seek is not None:
+            QTimer.singleShot(0, self._apply_pending_seek)
+
+    def _on_seekable(self, ready):
+        if ready and self._pending_seek is not None:
+            # FFmpeg announces seekability before setSource has finished. Seeking
+            # inside that notification can silently leave playback at 0:00.
+            QTimer.singleShot(0, self._apply_pending_seek)
+
+    def _apply_pending_seek(self):
+        if self._pending_seek is None or not self.player or not self.player.isSeekable():
+            return
+        if self.player.mediaStatus().name in ('NoMedia', 'LoadingMedia', 'InvalidMedia'):
+            return
+        ms = self._pending_seek
+        self._pending_seek = None
+        self.player.setPosition(ms)
+        if self._play_after_seek:
+            self._play_after_seek = False
+            self.player.play()
+
+    def _seek_link(self, url):
+        if url.scheme() != 'voice-seek':
+            return
+        try:
+            ms = int(url.path())
+        except ValueError:
+            return
+        self._slider_seek(ms)
+        if self._pending_seek is not None:
+            self._play_after_seek = True
+        elif self.player is not None and self._playback_path is not None:
+            self.player.play()
+
+    def _toggle_play(self):
+        if self._ensure_player():
+            from PyQt6.QtMultimedia import QMediaPlayer
+            if self._pending_seek is not None:
+                self._play_after_seek = not self._play_after_seek
+            elif self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self.player.pause()
+            else:
+                self.player.play()
+
+    def _stop_playback(self):
+        self._pending_seek = None
+        self._play_after_seek = False
+        if self.player is not None:
+            self.player.stop()
+            self.player.setSource(QUrl())
+        self._playback_path = None
+        self._track_path = None
+        self.timeline.set_track(None, 0)
+        self.text.playhead(None)
+
     def poll(self):
         """Дописать новые фразы идущего сеанса."""
-        if not self.sid:
+        if not self.sid or self._shown_improved:
             return
         try:
             size = os.path.getsize(self._path())
@@ -704,7 +1149,7 @@ class TranscriptView(QWidget):
         bar = self.text.verticalScrollBar()
         far = bar.maximum() - bar.value() > 40
         self._place_jump()
-        self.jump.show_it(far and not self._follow, self._unseen)
+        self.jump.show_it(far and not self._follow and (self.live or bar.value() > 150), self._unseen)
 
     def to_bottom(self):
         bar = self.text.verticalScrollBar()
@@ -719,18 +1164,27 @@ class TranscriptView(QWidget):
     # ---------- действия ----------
 
     def _rename(self):
-        if self.sid:
+        if self.sid and self.title.isModified():
             history.rename(self.sid, self.title.text())
+            self.title.setModified(False)
             self.changed.emit()
 
     def _copy(self):
         if self.sid:
-            QGuiApplication.clipboard().setText(history.as_text(self.sid))
+            rows = self._improved_lines if self._shown_improved else None
+            QGuiApplication.clipboard().setText(history.as_text(self.sid, rows))
             self.copy.set_on(True)
             QTimer.singleShot(900, lambda: self.copy.set_on(False))
 
+    def _cancel_file(self):
+        self.parentWidget().cancel_file(self.sid)
+
     def _delete(self):
         if not self.sid:
+            return
+        job = improve.JOBS.get(self.sid)
+        if self.sid in history.jobs or session_audio.is_recording(self.sid) or history.is_finishing(self.sid) or (job and not job.finished):
+            self.parentWidget().win.toast('Запись ещё используется', 'info')
             return
         if not self._armed:
             # первое нажатие только взводит: кнопка краснеет
@@ -740,7 +1194,13 @@ class TranscriptView(QWidget):
             self.trash.kick()
             self._disarm.start(2600)
             return
-        history.delete(self.sid)
+        self._stop_playback()
+        try:
+            history.delete(self.sid)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.parentWidget().win.toast(str(exc), 'warn')
+            self._reset_trash()
+            return
         self.sid = None
         self.changed.emit()
         self.close_view()
@@ -752,6 +1212,8 @@ class TranscriptView(QWidget):
         self.trash.kick()
 
     def close_view(self):
+        self._stop_playback()
+        self._hide_search()
         self.hide()
         self.closed.emit()
 
@@ -760,7 +1222,21 @@ class TranscriptView(QWidget):
 # ЭКРАН
 # ============================================================
 
+def _read_session_snapshot(target):
+    try:
+        sessions = [replace(session) for session in history.list_sessions()]
+    except Exception:
+        sessions = None
+    page = target()
+    if page is not None:
+        try:
+            page._sessions_ready.emit(sessions)
+        except RuntimeError:
+            pass  # Widget deleted while the read was in flight.
+
+
 class HistoryPage(QWidget):
+    _sessions_ready = pyqtSignal(object)
     def __init__(self, win, parent=None):
         super().__init__(parent)
         self.win = win
@@ -771,16 +1247,35 @@ class HistoryPage(QWidget):
         top = RowCard()
         self.enabled = Toggle(win.config.history_enabled)
         self.enabled.toggled.connect(self._toggle)
-        top.add(Row('history', 'Сохранять', self.enabled, tooltip='Записывать расшифровки на этот компьютер'))
-        self.folder = IconButton('external', 32, 16, tooltip='Открыть папку')
-        self.folder.clicked.connect(self._open_folder)
-        self.add_file = IconButton('plus', 32, 17, tooltip='Расшифровать запись или видео.\n'
-                                                           'Файлы можно и просто перетащить в окно')
-        self.add_file.clicked.connect(self._pick_files)
-        top.add(Row('file', 'Файл', self.add_file, height=48))
-        top.add(Row('folder', 'Папка', self.folder, color=FG_DIM, height=48))
+        top.add(Row('history', 'Сохранять текст', self.enabled, height=49,
+                    tooltip='Хранить расшифровки на этом компьютере'))
+        self.save_audio = Toggle(win.config.history_audio)
+        self.save_audio.toggled.connect(self._toggle_audio)
+        top.add(Row('waves', 'Сохранять аудио', self.save_audio, height=49,
+                    tooltip='Только выбранные для субтитров источники'))
+        self.audio_format = AudioFormatBox(win.config.history_audio_format)
+        self.audio_format.currentIndexChanged.connect(self._choose_audio_format)
+        tip = ('Для следующей записи, в том числе «Только звук». '
+               'FLAC без потерь, WAV без сжатия, Opus для речи с потерями.')
+        self.audio_format.setToolTip(tip)
+        top.add(Row('audio-file', 'Формат аудио', self.audio_format, tooltip=tip, height=49))
+        self.sync_audio_toggle()
         lay.addWidget(top)
-        self._waiting: list[str] = []       # файлы ждут загрузки моделей
+        lay.addSpacing(2)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.add_file = AudioAction('Расшифровать файл', 'file', size=38,
+                                    hint='Выбрать аудио или видео. Можно и перетащить файл в окно')
+        self.add_file.clicked.connect(self._pick_files)
+        self.folder = AudioAction('Папка', 'folder', size=38, hint='Открыть папку с записями')
+        self.folder.clicked.connect(self._open_folder)
+        actions.addWidget(self.add_file, 3)
+        actions.addWidget(self.folder, 2)
+        lay.addLayout(actions)
+        lay.addSpacing(2)
+        self._waiting: list = []       # задания ждут загрузки моделей
+        self._cancelled: set[str] = set()
+        self._file_result = (None, '')
         self._watch: dict[str, object] = {}  # запущенные задания - сообщить об ошибке
 
         self.scroll = QScrollArea()
@@ -805,6 +1300,12 @@ class HistoryPage(QWidget):
         self._tick.start(1000)
         self._ticks = 0
         self._sig = None
+        self._session_snapshot = {}
+        self._refresh_running = False
+        self._refresh_pending = False
+        self._refresh_error = False
+        self._sessions_ready.connect(self._apply_sessions, Qt.ConnectionType.QueuedConnection)
+        self.empty.hide()
 
     def resizeEvent(self, e):
         self.view.setGeometry(self.rect())
@@ -814,8 +1315,32 @@ class HistoryPage(QWidget):
         self.refresh()
 
     def refresh(self):
-        sessions = history.list_sessions()
-        live = self.win.engine.history.live_id
+        if self._refresh_running:
+            self._refresh_pending = True
+            return
+        self._refresh_running = True
+        try:
+            threading.Thread(target=_read_session_snapshot, args=(weakref.ref(self),),
+                             daemon=True, name='history-list').start()
+        except RuntimeError:
+            self._apply_sessions(None)
+
+    def _apply_sessions(self, sessions):
+        self._refresh_running = False
+        pending, self._refresh_pending = self._refresh_pending, False
+        if sessions is None:
+            if self.isVisible() and not self._refresh_error:
+                self.win.toast('Не удалось обновить историю', 'warn')
+            self._refresh_error = True
+            return
+        self._refresh_error = False
+        self._show_sessions(sessions)
+        if pending and self.isVisible():
+            self.refresh()
+
+    def _show_sessions(self, sessions):
+        self._session_snapshot = {s.id: s for s in sessions}
+        live = None if getattr(self.win, 'audio_only_active', False) else self.win.engine.history.live_id
         sig = tuple((s.id, s.title) for s in sessions) + (live, day_label(time.time()))
         if sig != self._sig:
             self._sig = sig
@@ -835,16 +1360,18 @@ class HistoryPage(QWidget):
         # пока экран открыт, идущий сеанс дописывается сам
         if not self.isVisible() or self.window().isMinimized():
             return
-        live = self.win.engine.history.live_id
+        live = None if getattr(self.win, 'audio_only_active', False) else self.win.engine.history.session_id
         if self.view.isVisible():
+            self.view._sync_audio()
             if self.view.sid and self.view.live:
                 self.view.poll()
-                if self.view.sid != live and self.view.sid not in history.jobs:
+                if (self.view.sid != live and self.view.sid not in history.jobs
+                        and not history.is_finishing(self.view.sid)):
                     self.view.poll()
                     self.view.set_live(False)
         elif history.jobs:
             self.refresh()
-        elif live or self._sig is None:
+        else:
             # список не обязан успевать за каждой фразой - раз в три секунды
             self._ticks += 1
             if self._ticks % 3 == 0 or self._sig is None:
@@ -854,7 +1381,11 @@ class HistoryPage(QWidget):
         self.view.setGeometry(self.rect())
         self.view.show()
         self.view.raise_()
-        self.view.open(sid, live=sid == self.win.engine.history.live_id or sid in history.jobs)
+        audio_only = getattr(self.win, 'audio_only_active', False)
+        self.view.open(sid, live=(sid in history.jobs or
+                                 (not audio_only and (sid == self.win.engine.history.session_id
+                                                      or history.is_finishing(sid)))),
+                       session=self._session_snapshot.get(sid))
 
     # ---------- файлы ----------
 
@@ -866,48 +1397,133 @@ class HistoryPage(QWidget):
         self.add_files(paths)
 
     def add_files(self, paths: list[str]):
-        paths = [p for p in paths if os.path.isfile(p)]
+        paths = [p for p in dict.fromkeys(paths)
+                 if os.path.isfile(p) and os.path.splitext(p)[1].lower() in file_transcribe.EXTENSIONS]
         if not paths:
-            return
-        self._waiting += paths
+            self.win.toast('Выбери аудио или видео для расшифровки', 'info')
+            return False
+        if getattr(self.win, 'audio_only_active', False):
+            self.win.toast('Сначала останови запись «Только звук»', 'info')
+            return False
+        jobs = [file_transcribe.FileJob(path, self.win.engine) for path in paths]
+        self._waiting.extend(jobs)
+        self._watch.update((job.sid, job) for job in jobs)
+        self._file_result = (None, '')
+        self.open_session(jobs[0].sid)
+        self._tick.setInterval(250)
         if self.win.engine.stt is None:
             self.win.load_models()
-        self._start_waiting()
+        self._start_waiting(handle_model_error=False)
+        return True
 
-    def _start_waiting(self):
-        eng = self.win.engine
-        if not self._waiting or eng.stt is None or eng.vad is None:
+    def _file_message(self, job):
+        if job.sid in self._cancelled:
+            return 'Останавливаю…'
+        if job in self._waiting:
+            return 'Подготавливаю расшифровку…'
+        if not job.done:
+            return 'Распознаю речь…'
+        return ''
+
+    def cancel_file(self, sid):
+        job = self._watch.get(sid)
+        if job is None or job.done:
             return
-        for path in self._waiting:
-            job = file_transcribe.FileJob(path, eng)
-            self._watch[job.sid] = job
-            job.start()
-        self._waiting = []
+        self._cancelled.add(sid)
+        job.cancel()
+        if job in self._waiting:
+            self._waiting.remove(job)
+            history.jobs.pop(sid, None)
+            job.done = True
+        self._check_jobs()
+        if self.view.sid == sid:
+            self.view._sync_audio()
+
+    def _start_waiting(self, *, handle_model_error=True):
+        eng = self.win.engine
+        if not self._waiting or getattr(self.win, 'audio_only_active', False):
+            return
+        if eng.state.name == 'ERROR':
+            loader = getattr(self.win, 'loader', None)
+            if not handle_model_error or (loader is not None and loader.isRunning()):
+                return
+            for job in self._waiting:
+                history.jobs.pop(job.sid, None)
+                job.error, job.done = 'Модель не загрузилась', True
+            self._waiting.clear()
+            return
+        if (eng.state.name == 'LOADING' or eng.stt is None or eng.vad is None
+                or any(not j.finished for j in improve.JOBS.values())):
+            return
+        # Один файл за раз: не делим время видеокарты между пачкой файлов.
+        if any(not j.done and j not in self._waiting for j in self._watch.values()):
+            return
+        self._waiting.pop(0).start()
         self._sig = None
-        self.refresh()
 
     def _check_jobs(self):
+        changed = False
         for sid, job in list(self._watch.items()):
             if not job.done:
                 continue
             del self._watch[sid]
-            if job.error:
-                if not history.load(sid):
+            cancelled = sid in self._cancelled
+            self._cancelled.discard(sid)
+            try:
+                has_text = (history.history_dir() / f'{sid}.jsonl').stat().st_size > 0
+            except OSError:
+                has_text = False
+            message = ('Расшифровка остановлена' if cancelled else
+                       'Не удалось расшифровать файл' if job.error else
+                       'Не удалось разобрать речь в файле' if not has_text else '')
+            if sid == self.view.sid:
+                self._file_result = (sid, message)
+                self.view.poll()
+                self.view.set_live(False)
+                self.view._sync_audio()
+            if message and not has_text:
+                try:
                     history.delete(sid)
-                self.win.toast(f'{job.path.name}: не получилось прочитать', 'error')
+                except OSError:
+                    pass
+            if job.error and sid != self.view.sid:
+                self.win.toast(f'{job.path.name}: {message.lower()}', 'error')
+            changed = True
+        if not self._watch:
+            self._tick.setInterval(1000)
+        if changed:
             self._sig = None
-        if not self._watch and not history.jobs:
-            return
-        if self.isVisible():
-            self.refresh()
+            if self.isVisible() and not self.view.isVisible():
+                self.refresh()
 
     def _toggle(self, on: bool):
         self.win.config.history_enabled = on
         self.win.engine.history.enabled = on
+        if not on and self.win.engine._audio_recorder:
+            self.win.engine._audio_recorder.close()
         self.win.save()
+        self.sync_audio_toggle()
+
+    def _toggle_audio(self, on: bool):
+        self.win.config.history_audio = on
+        self.win.save()
+        self.sync_audio_toggle()
+
+    def _choose_audio_format(self, index):
+        value = self.audio_format.itemData(index)
+        if value is not None:
+            self.win.config.history_audio_format = value
+            self.win.save()
+
+    def sync_audio_toggle(self):
+        running = self.win.engine.state.name in ('STARTING', 'RUNNING')
+        self.enabled.setEnabled(not running or self.win.engine._audio_recorder is None)
+        self.save_audio.setEnabled(self.win.config.history_enabled and not running)
+        self.audio_format.setEnabled(True)
 
     def _open_folder(self):
         os.startfile(str(history.history_dir()))
 
     def leave(self):
+        self.view._stop_playback()
         self.view.hide()

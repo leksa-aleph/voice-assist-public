@@ -6,7 +6,7 @@
 
 #define AppName "voice-assist"
 ; версия и стадия - те же, что в version.py (тест сверяет); Stage "" - обычный выпуск
-#define AppVersion "1.0.0"
+#define AppVersion "1.1.0"
 #define Stage "beta"
 #define AppPublisher "leksa-aleph"
 #define AppURL "https://github.com/leksa-aleph/voice-assist-public"
@@ -67,35 +67,29 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Types]
 #ifdef WithEnglish
-Name: "full"; Description: "Всё: русская и английская речь, перевод"
-Name: "compact"; Description: "Только русская речь"
+Name: "full"; Description: "С переводом английской речи"
+Name: "compact"; Description: "Без перевода"
   #define AllTypes "full compact custom"
 #else
-Name: "full"; Description: "Русская речь"
+Name: "full"; Description: "Субтитры без перевода"
   #define AllTypes "full custom"
 #endif
 Name: "custom"; Description: "Выбрать"; Flags: iscustom
 
 [Components]
-Name: "main"; Description: "Субтитры русской речи"; Types: {#AllTypes}; Flags: fixed
+Name: "main"; Description: "Субтитры и запись звука"; Types: {#AllTypes}; Flags: fixed
 #ifdef WithEnglish
-Name: "english"; Description: "Английская речь и перевод на русский (+1 ГБ)"; Types: full
+Name: "english"; Description: "Перевод с английского на русский"; Types: full
 #endif
 #ifdef WithGpu
-Name: "gpu"; Description: "Распознавание на видеокарте (несколько МБ: веса общие с процессором)"; Types: {#AllTypes}
+Name: "gpu"; Description: "Распознавание на видеокарте (DirectML)"; Types: {#AllTypes}
 #endif
 
 [Files]
-Source: "{#SrcDir}\*"; Excludes: "{#M}\parakeet,{#M}\translate,{#M}\onnx\v3_e2e_rnnt_encoder.gpu.*"; DestDir: "{app}"; Components: main; Flags: ignoreversion recursesubdirs createallsubdirs
-#ifdef WithGpu
-Source: "{#SrcDir}{#M}\onnx\v3_e2e_rnnt_encoder.gpu.*"; DestDir: "{app}{#M}\onnx"; Components: gpu; Flags: ignoreversion
-#endif
+Source: "{#SrcDir}\*"; Excludes: "\_internal\models\translate\*,\_internal\models\onnx\gigaam-v4\encoder.fp16.onnx"; DestDir: "{app}"; Components: main; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SrcDir}{#M}\onnx\gigaam-v4\encoder.fp16.onnx"; DestDir: "{app}{#M}\onnx\gigaam-v4"; Components: gpu; Flags: ignoreversion
 #ifdef WithEnglish
-Source: "{#SrcDir}{#M}\parakeet\*"; Excludes: "encoder-model.gpu.*"; DestDir: "{app}{#M}\parakeet"; Components: english; Flags: ignoreversion
 Source: "{#SrcDir}{#M}\translate\*"; DestDir: "{app}{#M}\translate"; Components: english; Flags: ignoreversion
-  #ifdef WithGpu
-Source: "{#SrcDir}{#M}\parakeet\encoder-model.gpu.*"; DestDir: "{app}{#M}\parakeet"; Components: english and gpu; Flags: ignoreversion
-  #endif
 #endif
 Source: "..\README.md"; DestDir: "{app}"; DestName: "README.txt"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
@@ -103,24 +97,17 @@ Source: "..\docs\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; DestName: "THIRD_PAR
 Source: "..\docs\licenses\*.txt"; DestDir: "{app}\_internal\licenses\models"; Flags: ignoreversion
 
 [InstallDelete]
-; модели прошлых версий: теперь у процессора и видеокарты общие веса (*.npz)
-Type: files; Name: "{app}{#M}\onnx\v3_e2e_rnnt_encoder.fp16.onnx"
-Type: files; Name: "{app}{#M}\onnx\v3_e2e_rnnt_encoder.int8.onnx"
-Type: files; Name: "{app}{#M}\onnx\v3_e2e_rnnt_encoder.gpu.npz"
-Type: files; Name: "{app}{#M}\parakeet\encoder-model.int8.onnx"
-Type: files; Name: "{app}{#M}\parakeet\encoder-model.gpu.npz"
-; сняли компонент при обновлении - его модели больше не нужны
+; Only remove obsolete application files from 1.0. Never remove user profiles.
+Type: files; Name: "{app}{#M}\onnx\v3_e2e_rnnt_encoder.*"
+Type: files; Name: "{app}{#M}\onnx\v3_e2e_rnnt_vocab.txt"
+Type: files; Name: "{app}{#M}\onnx\rnnt_head.npz"
+Type: filesandordirs; Name: "{app}{#M}\parakeet"
 #ifdef WithEnglish
-Type: filesandordirs; Name: "{app}{#M}\parakeet"; Components: not english
 Type: filesandordirs; Name: "{app}{#M}\translate"; Components: not english
 #else
-Type: filesandordirs; Name: "{app}{#M}\parakeet"
 Type: filesandordirs; Name: "{app}{#M}\translate"
 #endif
-#ifdef WithGpu
-Type: files; Name: "{app}{#M}\onnx\v3_e2e_rnnt_encoder.gpu.*"; Components: not gpu
-Type: files; Name: "{app}{#M}\parakeet\encoder-model.gpu.*"; Components: not gpu
-#endif
+Type: files; Name: "{app}{#M}\onnx\gigaam-v4\encoder.fp16.onnx"; Components: not gpu
 
 [Icons]
 Name: "{group}\Voice Assist"; Filename: "{app}\{#AppExe}"

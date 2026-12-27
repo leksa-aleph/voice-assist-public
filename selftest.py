@@ -2,7 +2,7 @@
 Самопроверка без окна: voice-assist.exe --selftest
 
 Ничего не трогает в настройках. Проверяет, что модели грузятся, как быстро
-считает процессор, работает ли видеокарта (русская и английская модель),
+считает процессор, работает ли видеокарта,
 переводчик и чтение файлов. Отчёт -
 %TEMP%\\voice-assist-selftest.txt (у оконной сборки нет консоли).
 """
@@ -46,6 +46,8 @@ def run() -> int:
 
     say(f'onnxruntime {ort.__version__}, {", ".join(ort.get_available_providers())}')
     say(f'процессор: {os.cpu_count()} потоков')
+    v4 = asr_onnx.gigaam_v4_enabled()
+    say(f'GigaAM v{4 if v4 else 3}')
     md = asr_onnx.model_dir()
     a = np.zeros(4 * asr_onnx.SAMPLE_RATE, dtype=np.float32)
     a[::97] = 0.01
@@ -56,10 +58,10 @@ def run() -> int:
         m.recognize([a])
         return f'x{4 / (time.perf_counter() - t0):.0f}'
 
-    step('распознавание на процессоре', lambda: speed(asr_onnx.GigaAM(md)))
+    step('распознавание на процессоре', lambda: speed(asr_onnx.GigaAM(md, v4=v4)))
 
     def gpu():
-        m = asr_onnx.GigaAM(md, gpu=True)
+        m = asr_onnx.GigaAM(md, gpu=True, v4=v4)
         if not m.gpu:
             return f'нет ({m.gpu_error})'
         return speed(m)
@@ -73,18 +75,19 @@ def run() -> int:
 
     step('DirectML', dml_path)
 
-    def english(gpu):
-        import asr_parakeet
-        if not asr_parakeet.available():
-            return 'не установлено'
-        m = asr_parakeet.Parakeet(asr_parakeet.model_dir(), gpu=gpu)
-        if gpu and not m.gpu:
-            return f'нет ({m.gpu_error})'
-        clip = np.load(asr_parakeet.model_dir() / 'selfcheck.npy').astype(np.float32) / 32768
-        return f'{speed(m)}: {m.recognize([clip])[0].text}'
+    def components():
+        from PyQt6.QtMultimedia import QMediaPlayer
+        from paths import resource_path
+        import improve, engine, session_audio
+        if sys.platform == 'win32':
+            from pycaw.pycaw import AudioUtilities
+            from proctap._native import ProcessLoopback
+            from proctap.backends.windows import WindowsBackend
+        if not improve.EXE.is_file() or not improve.MODEL.is_file():
+            raise FileNotFoundError('Не найдены файлы Nemotron')
+        return 'Qt Multimedia, аудио, Nemotron'
 
-    step('английская речь на процессоре', lambda: english(False))
-    step('английская речь на видеокарте', lambda: english(True))
+    step('компоненты', components)
 
     def translate():
         import translate_onnx

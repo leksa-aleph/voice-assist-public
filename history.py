@@ -36,6 +36,7 @@ class Session:
     started: float = 0.0
     ended: float = 0.0
     lines: int = 0
+    audio_duration: Optional[float] = None   # полная длина записи, включая паузы
     speakers: list = field(default_factory=list)
     preview: str = ''           # начало разговора - чтобы узнать сеанс в списке
     file: bool = False          # расшифровка файла: время в тексте - от начала записи
@@ -48,6 +49,23 @@ class Session:
 
 _lock = threading.Lock()
 _cache: dict[str, tuple[float, Session]] = {}   # id -> (mtime, сводка)
+
+
+_finishing: set[str] = set()
+
+
+def mark_finishing(sid: str, pending: bool):
+    """Keep an old session alive until its last ASR and translation jobs are durable."""
+    with _lock:
+        if pending:
+            _finishing.add(sid)
+        else:
+            _finishing.discard(sid)
+
+
+def is_finishing(sid: str) -> bool:
+    with _lock:
+        return sid in _finishing
 
 
 def _index_path() -> Path:
@@ -135,17 +153,35 @@ def list_sessions() -> list[Session]:
     """Сеансы, новые сверху. Файл, который ещё считается, виден сразу."""
     titles = _read_index()
     out = []
-    seen = set()
+    seen = {}
     for p in history_dir().glob('*.jsonl'):
         s = _summary(p, titles)
         if s is not None:
             out.append(s)
-            seen.add(s.id)
+            seen[s.id] = s
+            s.audio_duration = None
     for sid, job in list(jobs.items()):
         if sid not in seen:
             meta = titles.get(sid) if isinstance(titles.get(sid), dict) else {}
             out.append(Session(sid, history_dir() / f'{sid}.jsonl', title=meta.get('title', ''),
                                started=job.base, ended=job.base, file=True, base=job.base))
+    import session_audio
+    root = session_audio.records()
+    if root.is_dir():
+        for sub in root.iterdir():
+            if not sub.is_dir():
+                continue
+            rec = session_audio.manifest(sub.name)
+            if rec:
+                if sub.name in seen:
+                    seen[sub.name].audio_duration = rec['duration']
+                    continue
+                meta = titles.get(sub.name, {})
+                base = float(rec['base'])
+                out.append(Session(sub.name, history_dir() / f'{sub.name}.jsonl',
+                                   title=meta.get('title', ''), started=base,
+                                   ended=base+rec['duration'], audio_duration=rec['duration'],
+                                   preview='Сохранена запись'))
     out.sort(key=lambda s: s.started, reverse=True)
     return out
 
@@ -204,6 +240,10 @@ def rename(sid: str, title: str):
 
 
 def delete(sid: str):
+    import session_audio
+    if session_audio.is_recording(sid) or is_finishing(sid):
+        raise RuntimeError('Остановите запись перед удалением')
+    session_audio.remove(sid)
     job = jobs.pop(sid, None)
     if job is not None:
         job.cancel()
@@ -240,13 +280,13 @@ class Grouper:
         return new
 
 
-def as_text(sid: str) -> str:
+def as_text(sid: str, lines=None) -> str:
     """Расшифровка простым текстом - для копирования."""
     out: list[str] = []
     g = Grouper()
     meta = _read_index().get(sid)
     base = float(meta['base']) if isinstance(meta, dict) and meta.get('file') and 'base' in meta else None
-    for ln in load(sid):
+    for ln in load(sid) if lines is None else lines:
         who = ln.get('who') or '?'
         t = float(ln.get('t', 0))
         if g.feed(who, t):
@@ -281,7 +321,8 @@ class Recorder:
     def begin(self):
         with self._lock:
             self._close()
-            self._sid = time.strftime('%Y%m%d-%H%M%S')
+            import uuid
+            self._sid = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8]
 
     def end(self):
         with self._lock:

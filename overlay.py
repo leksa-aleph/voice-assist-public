@@ -354,12 +354,12 @@ class CardRenderer:
         name_w = nm.horizontalAdvance(name.upper()) if name else 0.0
         name_h = (nm.height() + size * 0.12) if name else 0.0
         content_w = max(used, name_w)
-        if align == 'center' and words:
+        if align in ('center', 'right') and words:
             # каждая строка по центру карточки, как в кино
             ends: dict[int, float] = {}
             for w, x, ln in words:
                 ends[ln] = x + tm.horizontalAdvance(w.text)
-            words = [(w, x + (content_w - ends[ln]) / 2, ln) for w, x, ln in words]
+            words = [(w, x + (content_w - ends[ln]) / (2 if align == 'center' else 1), ln) for w, x, ln in words]
         lay = _Layout(words, line + 1 if words else 0, content_w, name, name_w,
                       pad_x, pad_y, name_h, tm.height(), firsts, align)
         card._layout_key = key
@@ -832,7 +832,7 @@ class OverlayWindow(QWidget, SubtitleModel):
         self._kick()
 
     def set_align(self, align: str):
-        self.style_.align = 'center' if align == 'center' else 'left'
+        self.style_.align = align if align in ('center', 'right') else 'left'
         self._kick()
 
     def set_max_lines(self, n: int):
@@ -1130,7 +1130,9 @@ def paint_feed(p: QPainter, area: QRectF, renderer: CardRenderer, cards: list,
 
     w = feed.w
     h = feed.h + 2 * pad_y
-    x = area.left() + (area.width() - w) / 2 if style.align == 'center' else area.left() + MARGIN
+    x = (area.left() + (area.width() - w) / 2 if style.align == 'center'
+         else area.right() - MARGIN - w if style.align == 'right'
+         else area.left() + MARGIN)
     y = area.bottom() - MARGIN - h
     rect = QRectF(x, y, w, h)
     feed.rect = rect
@@ -1190,7 +1192,8 @@ def paint_feed(p: QPainter, area: QRectF, renderer: CardRenderer, cards: list,
                 nc = QColor(color)
                 nc.setAlpha(int(235 * na))
                 p.setPen(nc)
-                nx = tx + (lay.content_w - lay.name_w) / 2 if style.align == 'center' else tx
+                nx = (tx + (lay.content_w - lay.name_w) / 2 if style.align == 'center'
+                  else tx + lay.content_w - lay.name_w if style.align == 'right' else tx)
                 p.drawText(QPointF(nx, cy + nm.ascent()), lay.name.upper())
             cy += name_h
         renderer.paint_words(p, lay, tx, cy, ca, now, size, row_alpha, tr_color)
@@ -1249,7 +1252,7 @@ class OverlayEditor(QWidget):
     Внутри - примерные субтитры в текущем стиле.
     """
     geometry_changed = pyqtSignal(int, int, int, int)
-    closed = pyqtSignal()
+    closed = pyqtSignal(bool)
 
     def __init__(self, style: OverlayStyle):
         super().__init__()
@@ -1265,7 +1268,8 @@ class OverlayEditor(QWidget):
         self._start_pos = QPoint()
         self._start_geom = QRect()
         self._hover = None
-        self._cards = demo_cards('d')
+        self._accepted = False
+        self._cards = demo_cards('d', n=2)
 
     def set_font_size(self, size: int):
         self.style_.font_size = size
@@ -1302,7 +1306,24 @@ class OverlayEditor(QWidget):
         self._start_geom = self.geometry()
 
     def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.apply()
+
+    def apply(self):
+        self._accepted = True
         self.close()
+
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        self._geometry_changed()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._geometry_changed()
+
+    def _geometry_changed(self):
+        g = self.geometry()
+        self.geometry_changed.emit(g.x(), g.y(), g.width(), g.height())
 
     def mouseMoveEvent(self, e):
         if not self._drag:
@@ -1324,12 +1345,15 @@ class OverlayEditor(QWidget):
                 g.setTop(min(g.top() + d.y(), g.bottom() - EDIT_MIN_H))
             if k in ('bottom', 'bl', 'br'):
                 g.setBottom(max(g.bottom() + d.y(), g.top() + EDIT_MIN_H))
-        if g.left() < screen.left(): g.moveLeft(screen.left())
-        if g.top() < screen.top(): g.moveTop(screen.top())
-        if g.right() > screen.right(): g.moveRight(screen.right())
-        if g.bottom() > screen.bottom(): g.moveBottom(screen.bottom())
+        if k == 'move':
+            g.moveLeft(max(screen.left(), min(g.left(), screen.right() - g.width() + 1)))
+            g.moveTop(max(screen.top(), min(g.top(), screen.bottom() - g.height() + 1)))
+        else:
+            g.setLeft(max(screen.left(), g.left()))
+            g.setTop(max(screen.top(), g.top()))
+            g.setRight(min(screen.right(), g.right()))
+            g.setBottom(min(screen.bottom(), g.bottom()))
         self.setGeometry(g)
-        self.geometry_changed.emit(g.x(), g.y(), g.width(), g.height())
 
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
@@ -1337,8 +1361,12 @@ class OverlayEditor(QWidget):
             self._kind = None
 
     def keyPressEvent(self, e):
-        if e.key() in (Qt.Key.Key_Escape, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.apply()
+        elif e.key() == Qt.Key.Key_Escape:
             self.close()
+        else:
+            super().keyPressEvent(e)
 
     def paintEvent(self, _e):
         p = QPainter(self)
@@ -1388,7 +1416,7 @@ class OverlayEditor(QWidget):
         p.end()
 
     def closeEvent(self, e):
-        self.closed.emit()
+        self.closed.emit(self._accepted)
         super().closeEvent(e)
 
 

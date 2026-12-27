@@ -26,7 +26,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 import numpy as np
-import onnxruntime as ort
+from lazy_ort import ort
 
 import asr_onnx
 from asr_onnx import (GPU_LOCK, GpuReleased, Hypothesis, Word, available_gpu, gpu_bad_window, gpu_failed,

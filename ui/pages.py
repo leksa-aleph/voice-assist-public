@@ -24,10 +24,11 @@ import overlay
 import secret_store
 import version
 import voices
-from engine import EngineState
+from engine_state import EngineState
 from ui import icons
 from ui.anim import Anim, clock
-from ui.orb import Orb, SourceChip
+from ui.audio_controls import clock_text
+from ui.home_page import HomePage, HomeStatus
 from ui.theme import (
     ACCENT, BG0, BG1, BG2, BG3, FG, FG_DIM, FG_FAINT, PRIMARY, RED,
     ease_out, font, initials, lerp, mix, plural, qc, smooth, speaker_color, white, TAU,
@@ -57,39 +58,6 @@ def _hcenter(widget: QWidget) -> QHBoxLayout:
 # ============================================================
 # ГЛАВНЫЙ
 # ============================================================
-
-class HomePage(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 6, 14, 6)
-        lay.setSpacing(0)
-
-        self.members = AvatarStrip(16)
-        self.members.setVisible(False)
-        lay.addWidget(self.members)
-        lay.addStretch(2)
-
-        self.orb = Orb()
-        lay.addLayout(_hcenter(self.orb))
-        self.status = FadeLabel('', size=15, color=FG_DIM, weight=QFont.Weight.DemiBold,
-                                display=True)
-        lay.addSpacing(-8)
-        lay.addWidget(self.status)
-        lay.addStretch(3)
-
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(0)
-        self.mic_chip = SourceChip('mic', 'Микрофон')
-        self.sys_chip = SourceChip('speaker', 'Приложение')
-        self.bot_chip = SourceChip('headphones', 'Discord-бот')
-        for c in (self.mic_chip, self.sys_chip, self.bot_chip):
-            row.addStretch(1)
-            row.addWidget(c)
-        row.addStretch(1)
-        lay.addLayout(row)
-
 
 # ============================================================
 # ГОЛОСА
@@ -1211,8 +1179,12 @@ class ScreenPreview(AWidget):
     def __init__(self, overlay_win, parent=None):
         super().__init__(parent)
         self.ov = overlay_win
+        self.editor = None
         self.setFixedHeight(206)
         self.setMouseTracking(True)
+        self.setAccessibleName('Положение субтитров на экране')
+        self.setToolTip('За середину можно перемещать, за край менять размер. '
+                        'Кнопка справа откроет редактор на экране.')
         self.h = self.anim(0, 12)
         self.drag = self.anim(0, 12)
         self._kind = None
@@ -1243,8 +1215,11 @@ class ScreenPreview(AWidget):
     def _scale(self) -> float:
         return self._monitor().width() / max(1, self._screen().width())
 
+    def _target(self):
+        return self.editor if self.editor is not None else self.ov
+
     def _zone_widget(self) -> QRectF:
-        g = self.ov.geometry()
+        g = self._target().geometry()
         scr = self._screen()
         m = self._monitor()
         s = self._scale()
@@ -1253,7 +1228,7 @@ class ScreenPreview(AWidget):
 
     def _hit(self, pos: QPointF) -> Optional[str]:
         z = self._zone_widget()
-        e = self.EDGE
+        e = min(self.EDGE, max(2.0, min(z.width(), z.height()) * 0.20))
         if not z.adjusted(-e, -e, e, e).contains(pos):
             return None
         l, r = abs(pos.x() - z.left()) < e, abs(pos.x() - z.right()) < e
@@ -1303,15 +1278,19 @@ class ScreenPreview(AWidget):
             if k in ('bottom', 'bl', 'br'):
                 z.setBottom(max(z.bottom() + d.y(), z.top() + min_h))
         scr = QRectF(self._screen())
-        if z.left() < scr.left(): z.moveLeft(scr.left())
-        if z.top() < scr.top(): z.moveTop(scr.top())
-        if z.right() > scr.right(): z.moveRight(scr.right())
-        if z.bottom() > scr.bottom(): z.moveBottom(scr.bottom())
-        # прилипание к центру по горизонтали
-        if k == 'move' and abs(z.center().x() - scr.center().x()) < 24:
-            z.moveCenter(QPointF(scr.center().x(), z.center().y()))
+        if k == 'move':
+            z.moveLeft(max(scr.left(), min(z.left(), scr.right() - z.width())))
+            z.moveTop(max(scr.top(), min(z.top(), scr.bottom() - z.height())))
+        else:
+            z.setLeft(max(scr.left(), z.left()))
+            z.setTop(max(scr.top(), z.top()))
+            z.setRight(min(scr.right(), z.right()))
+            z.setBottom(min(scr.bottom(), z.bottom()))
         g = z.toRect()
-        self.ov.apply_geometry(g.x(), g.y(), g.width(), g.height())
+        if self.editor is not None:
+            self.editor.setGeometry(g)
+        else:
+            self.ov.apply_geometry(g.x(), g.y(), g.width(), g.height())
         self.update()
 
     def mousePressEvent(self, e):
@@ -1322,7 +1301,7 @@ class ScreenPreview(AWidget):
             return
         self._kind = k
         self._start = e.position()
-        self._start_zone = QRectF(self.ov.geometry())
+        self._start_zone = QRectF(self._target().geometry())
         self.drag.set(1.0)
         self.kick()
 
@@ -1331,8 +1310,9 @@ class ScreenPreview(AWidget):
             self._kind = None
             self.drag.set(0.0)
             self.kick()
-            g = self.ov.geometry()
-            self.geometry_changed.emit(g.x(), g.y(), g.width(), g.height())
+            if self.editor is None:
+                g = self.ov.geometry()
+                self.geometry_changed.emit(g.x(), g.y(), g.width(), g.height())
 
     def hover_changed(self, inside):
         if not inside and self._kind is None:
@@ -1393,6 +1373,16 @@ class ScreenPreview(AWidget):
         p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRoundedRect(z, 3, 3)
+        # A visible centre grip keeps the move area discoverable on small panels.
+        if min(z.width(), z.height()) >= 10:
+            size = min(14.0, z.height() - 2)
+            c = z.center()
+            p.setPen(QPen(white(0.13 + 0.18 * hv), 1))
+            p.setBrush(qc('#111217', 0.70 + 0.20 * hv))
+            p.drawEllipse(c, size / 2, size / 2)
+            icons.draw(p, 'move', QRectF(c.x() - size * 0.32, c.y() - size * 0.32,
+                                        size * 0.64, size * 0.64),
+                       qc(FG_DIM, 0.60 + 0.40 * hv), stroke=1.4)
         if hv > 0.01:
             for hx, hy in ((z.left(), z.top()), (z.right(), z.top()), (z.left(), z.bottom()), (z.right(), z.bottom())):
                 p.setPen(QPen(qc('#0A0B0D', hv), 1.5))
@@ -1424,8 +1414,9 @@ class OverlayPage(QWidget):
         row = QHBoxLayout()
         row.setSpacing(6)
         self.align = Pills([('left', None, 'align-left', 'По левому краю'),
-                            ('center', None, 'align-center', 'По центру')],
-                           cfg.overlay_align if cfg.overlay_align == 'center' else 'left')
+                            ('center', None, 'align-center', 'По центру'),
+                            ('right', '→', None, 'По правому краю')],
+                           cfg.overlay_align if cfg.overlay_align in ('center', 'right') else 'left')
         self.align.changed.connect(self._align)
         row.addWidget(self.align)
         row.addStretch(1)
@@ -1435,6 +1426,14 @@ class OverlayPage(QWidget):
         self.demo = IconButton('sparkles', 36, 18, tooltip='Показать пример')
         self.demo.clicked.connect(self._demo)
         row.addWidget(self.demo)
+        self.apply = IconButton('check', 36, 18, tooltip='Применить положение (Enter)')
+        self.apply.clicked.connect(self._apply_position)
+        row.addWidget(self.apply)
+        self.cancel = IconButton('x', 36, 18, tooltip='Отменить положение (Esc)')
+        self.cancel.clicked.connect(self._cancel_position)
+        row.addWidget(self.cancel)
+        self.apply.hide()
+        self.cancel.hide()
         lay.addLayout(row)
 
         text = RowCard()
@@ -1466,6 +1465,22 @@ class OverlayPage(QWidget):
         lay.addStretch(1)
 
         self._editor = None
+        self._demo_timer = QTimer(self)
+        self._demo_timer.setSingleShot(True)
+        self._demo_timer.timeout.connect(self._style_demo)
+
+    def _style_changed(self):
+        self.preview.update()
+        if self._editor is not None:
+            self._editor.update()
+        else:
+            self._demo_timer.start(110)
+
+    def _style_demo(self):
+        if (self.isVisible() and self._editor is None
+                and self.win.engine.state not in (EngineState.STARTING, EngineState.RUNNING)
+                and not self.ov.all_cards()):
+            self.ov.show_demo()
 
     @staticmethod
     def _fmt_ttl(v: int) -> str:
@@ -1479,13 +1494,13 @@ class OverlayPage(QWidget):
         self.win.config.overlay_align = a
         self.ov.set_align(a)
         self.win.save()
-        self.preview.update()
+        self._style_changed()
 
     def _lines(self, n: int):
         self.win.config.overlay_max_lines = n
         self.ov.set_max_lines(n)
         self.win.save()
-        self.preview.update()
+        self._style_changed()
 
     def _size(self, v):
         self.win.config.overlay_font_size = v
@@ -1493,7 +1508,7 @@ class OverlayPage(QWidget):
         if self._editor is not None:
             self._editor.set_font_size(v)
         self.win.save()
-        self.preview.update()
+        self._style_changed()
 
     def _ttl(self, v):
         self.win.config.overlay_ttl_sec = v
@@ -1504,12 +1519,14 @@ class OverlayPage(QWidget):
         self.win.config.overlay_bg_opacity = v
         self.ov.set_bg_opacity(v / 100)
         self.win.save()
-        self.preview.update()
+        self._style_changed()
 
     def _hover(self, v):
         self.win.config.overlay_hover_opacity = v
         self.ov.set_hover_opacity(v / 100)
-        if v < 100:
+        if self._editor is not None:
+            self._editor.update()
+        elif v < 100 and self.win.engine.state not in (EngineState.STARTING, EngineState.RUNNING):
             self.ov.preview_hover()
         self.win.save()
 
@@ -1518,27 +1535,50 @@ class OverlayPage(QWidget):
 
     def _edit_on_screen(self):
         if self._editor is not None:
-            self._editor.close()
+            self._apply_position()
             return
+        self._demo_timer.stop()
+        self._restore_overlay = self.ov.isVisible()
         self.ov.hide_overlay()
         self._editor = self.ov.open_editor()
+        self.preview.editor = self._editor
         self.edit.set_on(True)
+        self.apply.show()
+        self.cancel.show()
+        self.demo.hide()
         self._editor.geometry_changed.connect(lambda *_: self.preview.update())
         self._editor.closed.connect(self._editor_closed)
-
-    def _editor_closed(self):
-        ed, self._editor = self._editor, None
-        if ed is not None:
-            g = ed.geometry()
-            self.ov.apply_geometry(g.x(), g.y(), g.width(), g.height())
-            self.win.save_overlay_geometry(g.x(), g.y(), g.width(), g.height())
-        self.ov.show_overlay()
-        self.edit.set_on(False)
         self.preview.update()
 
-    def leave(self):
+    def _apply_position(self):
+        if self._editor is not None:
+            self._editor.apply()
+
+    def _cancel_position(self):
         if self._editor is not None:
             self._editor.close()
+
+    def _editor_closed(self, accepted: bool):
+        ed, self._editor = self._editor, None
+        self.preview.editor = None
+        if ed is not None and accepted:
+            g = ed.geometry()
+            self.ov.apply_geometry(g.x(), g.y(), g.width(), g.height())
+            g = self.ov.geometry()
+            self.win.save_overlay_geometry(g.x(), g.y(), g.width(), g.height())
+        if self._restore_overlay:
+            self.ov.show_overlay()
+        self.edit.set_on(False)
+        self.apply.hide()
+        self.cancel.hide()
+        self.demo.show()
+        self.preview.update()
+        if ed is not None:
+            ed.deleteLater()
+
+    def leave(self):
+        self._demo_timer.stop()
+        self._cancel_position()
 
 
 # ============================================================
@@ -1582,25 +1622,22 @@ class TunePage(QWidget):
     def __init__(self, win, parent=None):
         super().__init__(parent)
         self.win = win
-        lay = _page_layout(self, top=10)
-        lay.setSpacing(12)
-        self.presets = Segmented(self.PRESETS, win.config.recognition_preset)
+        lay = _page_layout(self, top=8)
+        lay.setSpacing(8)
+        self.presets = Segmented(self.PRESETS, win.config.recognition_preset, size=52)
         self.presets.setToolTip('Быстро - слово видно раньше, но процессор работает больше.\n'
                                 'Экономно - чуть позже, зато нагрузка меньше всего.')
         self.presets.changed.connect(win.set_preset)
         lay.addWidget(self.presets)
 
         card = RowCard()
-        import asr_parakeet
         import translate_onnx
         eng = win.engine
         self.eng = Toggle(eng.multilang)
         self.eng.toggled.connect(self._language)
-        self.eng_row = card.add(Row('languages', 'Английский', self.eng,
-                                    tooltip='Английская речь: распознаёт другая модель, она понимает\n'
-                                            'и английский, и русский, и ещё 23 языка - сама\n'
-                                            'разбирает, на каком говорят'))
-        self.eng_row.setVisible(asr_parakeet.available())
+        self.eng_row = card.add(Row('languages', 'Перевод EN → RU', self.eng,
+                                    tooltip='Распознаёт GigaAM v4. Переводит только английскую речь.'))
+        self.eng_row.setVisible(translate_onnx.available())
         self.view = Pills([('orig', 'EN', None, 'Только английский текст'),
                            ('both', 'EN+RU', None, 'Английский и перевод под ним'),
                            ('trans', 'RU', None, 'Только перевод на русский')],
@@ -1609,12 +1646,21 @@ class TunePage(QWidget):
         self.view_row = card.add(Row('captions', 'Показ', self.view))
         self._can_translate = translate_onnx.available()
         self.view_row.setVisible(eng.multilang and self._can_translate)
-        self.gpu = Toggle(win.config.use_gpu)
-        self.gpu.toggled.connect(self._gpu)
-        self.gpu_row = card.add(Row('gpu', 'Видеокарта', self.gpu,
-                                    tooltip='Распознавать на видеокарте: процессор почти свободен,\n'
-                                            'субтитры не отстают даже на слабом процессоре'))
-        self.gpu_row.setVisible(asr_onnx.available_gpu() and asr_onnx.gpu_models_present())
+        # Inspect the package at startup, not the native provider / session.
+        # The actual device is confirmed by the model worker only on demand.
+        from importlib.util import find_spec
+        self._can_gpu = find_spec('onnxruntime') is not None and asr_onnx.gpu_models_present()
+        self.gpu = Pills([(False, 'Процессор', None, 'Распознавать на процессоре'),
+                          (True, 'Видеокарта', None, 'Распознавать на видеокарте через DirectML')],
+                         self._can_gpu and win.config.use_gpu, cell=93)
+        self.gpu.changed.connect(self._gpu)
+        self.gpu.setAccessibleName('Устройство распознавания GigaAM v4')
+        self.gpu_row = card.add(Row('gpu', 'GigaAM v4', self.gpu if self._can_gpu else ValueText('Процессор'),
+                                    tooltip='Где GigaAM распознаёт речь. Разметка голосов Nemotron '
+                                            'использует процессор.' if self._can_gpu else
+                                            'Сейчас доступен только процессор. Для видеокарты нужны '
+                                            'DirectML и версия модели для GPU.'))
+        self.set_device(self._can_gpu and win.config.use_gpu)
         self.delay = ValueText('')
         self.delay_row = card.add(Row('activity', 'Задержка', self.delay,
                                       tooltip='От конца слова в звуке до появления на экране'))
@@ -1622,8 +1668,12 @@ class TunePage(QWidget):
         card.add(Row('cpu', 'Распознавание', self.infer, tooltip='Сколько считается одно окно звука'))
         self.speed = ValueText('', color=ACCENT)
         card.add(Row('zap', 'Скорость', self.speed, color=ACCENT,
-                     tooltip='Во сколько раз быстрее, чем говорят'))
+                     tooltip='Сколько секунд звука GigaAM обрабатывает за секунду.\n'
+                             'На коротких фразах множитель обычно меньше. Это не задержка субтитров.'))
+        for i in range(card.rows.count()):
+            card.rows.itemAt(i).widget().setFixedHeight(48)
         self.spark = Sparkline()
+        self.spark.setFixedHeight(34)
         self.spark_box = QWidget()
         sb = QHBoxLayout(self.spark_box)
         sb.setContentsMargins(52, 0, 14, 8)
@@ -1642,7 +1692,7 @@ class TunePage(QWidget):
         lc.setSpacing(6)
         lc.addWidget(ValueText(version.LABEL, color=FG_FAINT))
         lc.addWidget(self.log_btn)
-        logs.add(Row('file', 'Журнал', log_ctl, color=FG_DIM, height=48))
+        logs.add(Row('file', 'Журнал', log_ctl, color=FG_DIM, height=44))
         lay.addStretch(1)
         lay.addWidget(logs)
 
@@ -1668,10 +1718,11 @@ class TunePage(QWidget):
 
     def set_device(self, gpu: bool, busy: bool = False):
         """Переключатель показывает, где распознавание идёт на самом деле."""
-        self.gpu.setEnabled(not busy)
+        self.gpu.setEnabled(self._can_gpu and not busy)
+        self.gpu_row.title.set_text('Загрузка…' if busy else 'GigaAM v4')
         self.gpu_row.icon.set_color(ACCENT if gpu and not busy else PRIMARY)
-        if not busy and self.gpu.is_on() != gpu:
-            self.gpu.set_on(gpu)
+        if not busy:
+            self.gpu.set_current(bool(gpu))
 
     def update_stats(self, st: dict):
         infer = st.get('infer_ms')

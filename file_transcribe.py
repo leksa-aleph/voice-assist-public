@@ -29,8 +29,7 @@ MAX_PHRASE = int(10.0 * SR / BLOCK)     # длиннее - режем в сам�
 CUT_SEARCH = int(2.0 * SR / BLOCK)
 BATCH = 4
 
-EXTENSIONS = ('.mp3', '.wav', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.flac', '.wma', '.amr',
-              '.mp4', '.mkv', '.webm', '.mov', '.avi', '.wmv', '.flv', '.m4v', '.3gp', '.ts')
+from media_types import EXTENSIONS
 
 
 def decode(path: Path):
@@ -180,8 +179,9 @@ class FileJob:
             if worker is not None:
                 # режим «Перевод»: английские фразы - сразу с переводом
                 import translate_onnx
-                if not translate_onnx.is_russian(text):
-                    rec['tr'] = worker.translator.translate(text)
+                translated = translate_onnx.translate_for_display(worker.translator, text)
+                if translated != text:
+                    rec['tr'] = translated
             lines.append(rec)
         if lines and not self._cancel.is_set():
             history.append(self.sid, lines)

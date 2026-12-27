@@ -20,7 +20,7 @@ import unicodedata
 from pathlib import Path
 
 import numpy as np
-import onnxruntime as ort
+from lazy_ort import ort
 
 from asr_onnx import session_options
 
@@ -152,3 +152,34 @@ def is_russian(text: str) -> bool:
     cyr = sum(1 for ch in text if 'Ѐ' <= ch <= 'ӿ')
     lat = sum(1 for ch in text if 'a' <= ch.lower() <= 'z')
     return cyr >= lat
+
+
+# Preserve the Cyrillic parts of mixed utterances. Very short Latin inserts
+# (often product names, acronyms or code identifiers) stay as-is on purpose.
+import re as _re
+
+_LATIN_WORD = r"[A-Za-z][A-Za-z0-9]*(?:['’.-][A-Za-z0-9]+)*"
+_LATIN_RUN = _re.compile(rf"(?<![\w]){_LATIN_WORD}(?:[ \t]+{_LATIN_WORD})*")
+_CYRILLIC = _re.compile(r"[А-Яа-яЁё]")
+
+
+def is_mixed(text: str) -> bool:
+    return bool(_CYRILLIC.search(text) and _LATIN_RUN.search(text))
+
+
+def translate_for_display(translator, text: str) -> str:
+    if not is_mixed(text):
+        return text if is_russian(text) else (translator.translate(text) or text)
+
+    def translate_run(match):
+        src = match.group(0)
+        if len(src.split()) < 2 or not any(c.islower() for c in src):
+            return src
+        translated = translator.translate(src).strip().rstrip('.!?…')
+        if not translated:
+            return src
+        if match.start() and text[:match.start()].rstrip()[-1:] not in '.!?…:':
+            translated = translated[:1].lower() + translated[1:]
+        return translated
+
+    return _LATIN_RUN.sub(translate_run, text)

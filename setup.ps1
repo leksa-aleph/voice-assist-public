@@ -156,7 +156,7 @@ import sys
 try:
     import onnxruntime, numpy, sounddevice, av
     from PyQt6 import QtCore
-    from asr_onnx import CPU_MODEL, WEIGHTS, model_dir
+    from asr_onnx import V4_CPU_MODEL, V4_DIR, model_dir
     print(f"onnxruntime   : {onnxruntime.__version__}")
     print(f"numpy         : {numpy.__version__}")
     print("sounddevice   : ok")
@@ -164,8 +164,8 @@ try:
 except Exception as e:
     print(f"FAIL: {e}")
     sys.exit(1)
-need = [CPU_MODEL, WEIGHTS, "rnnt_head.npz", "fbanks.npz",
-        "silero_vad_v6.onnx", "wespeaker_resnet34.onnx", "v3_e2e_rnnt_vocab.txt"]
+need = ["fbanks.npz", "silero_vad_v6.onnx", "wespeaker_resnet34.onnx",
+        *[V4_DIR + "/" + n for n in (V4_CPU_MODEL, "rnnt_head.npz", "mel.npz", "vocab.txt")]]
 missing = [n for n in need if not (model_dir() / n).is_file()]
 if missing:
     print("models/onnx: нет " + ", ".join(missing))
@@ -182,7 +182,7 @@ try {
 if ($checkExit -eq 0) {
     Write-OK "Всё на месте"
 } elseif ($checkExit -eq 2) {
-    Write-Warn "Скопируйте _internal\models из установленной программы рядом с app.py. Подробнее в docs\DEVELOPMENT.md."
+    Write-Warn "Скопируйте _internal\models и _internal\runtime из установленной программы рядом с app.py. Подробнее в docs\DEVELOPMENT.md."
     exit 2
 } else {
     Write-Err "Что-то не импортируется. Лог выше."

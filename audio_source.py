@@ -15,6 +15,7 @@ Windows: WASAPI. Микрофон - обычный input через sounddevice.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import os
 import platform
@@ -528,6 +529,7 @@ class _ProcTapStream:
     def __init__(self, exe_name: str, samplerate: int, blocksize: int,
                  callback: Callable):
         self._exe_name = exe_name
+        self._capture_confirmed = threading.Event()
         self._target_sr = samplerate
         self._blocksize = blocksize
         self._user_cb = callback
@@ -568,6 +570,8 @@ class _ProcTapStream:
         return pids
 
     def _on_data(self, pid: int, pcm: bytes, frames: int):
+        if not self._capture_confirmed.is_set():
+            return
         try:
             sr, ch, width = self._formats.get(pid, (self.NATIVE_SR, self.NATIVE_CH, 4))
             samples = decode_pcm(pcm, ch, width)
@@ -622,7 +626,7 @@ class _ProcTapStream:
     @staticmethod
     def _check_process_specific(tap, pid: int):
         # ProcTap при неудаче молча переходит на весь системный звук.
-        # None - проверка недоступна, не мешаем работе.
+        # None - проверка недоступна: безопасный захват не подтверждён.
         native = getattr(getattr(tap, "_backend", None), "_native", None)
         checker = getattr(native, "is_process_specific", None)
         if checker is None:
@@ -648,6 +652,7 @@ class _ProcTapStream:
         # proctap только на Windows - импорт тут чтобы файл подгружался на Linux
         from proctap import ProcessAudioCapture
         _patch_proctap()
+        self._capture_confirmed.clear()
         pids = self._resolve_pids()
         log.info(f'Open system audio (Windows): proc={self._exe_name} '
                  f'pids={pids} target_sr={self._target_sr}')
@@ -657,6 +662,7 @@ class _ProcTapStream:
         for pid in pids:
             def on_data(pcm, frames, _pid=pid):
                 self._on_data(_pid, pcm, frames)
+            tap = None
             try:
                 tap = ProcessAudioCapture(pid, on_data=on_data)
                 conv = getattr(getattr(tap, '_backend', None), '_converter', None)
@@ -667,9 +673,14 @@ class _ProcTapStream:
                 tap.start()
             except Exception as e:
                 errors.append(f'pid={pid}: {e}')
+                if tap is not None:
+                    try:
+                        tap.close()
+                    except Exception:
+                        pass
                 continue
             self._taps.append(tap)
-            if self._check_process_specific(tap, pid) is False:
+            if self._check_process_specific(tap, pid) is not True:
                 not_specific.append(pid)
 
         if not_specific:
@@ -691,7 +702,10 @@ class _ProcTapStream:
         if errors:
             log.warning(f'Часть процессов не открылась: {"; ".join(errors)}')
 
+        self._capture_confirmed.set()
+
     def stop(self):
+        self._capture_confirmed.clear()
         for tap in self._taps:
             try:
                 tap.stop()
@@ -699,6 +713,7 @@ class _ProcTapStream:
                 log.warning(f'ProcTap stop error: {e}')
 
     def close(self):
+        self._capture_confirmed.clear()
         for tap in self._taps:
             try:
                 tap.close()
@@ -729,6 +744,25 @@ def _open_system_audio_windows(source_id: str, samplerate: int, blocksize: int,
 # ПУБЛИЧНЫЙ API
 # ============================================================
 
+@contextmanager
+def audio_thread_context():
+    """Initialize Windows COM on the thread owning the audio streams."""
+    if not IS_WINDOWS:
+        yield
+        return
+    import ctypes
+    ole32 = ctypes.windll.ole32
+    # COINIT_MULTITHREADED. An already initialized STA is also usable here.
+    hr = ole32.CoInitializeEx(None, 0)
+    if hr not in (0, 1) and hr & 0xFFFFFFFF != 0x80010106:
+        raise OSError(f'CoInitializeEx failed: 0x{hr & 0xFFFFFFFF:08x}')
+    try:
+        yield
+    finally:
+        if hr in (0, 1):
+            ole32.CoUninitialize()
+
+
 def list_microphones() -> list[AudioInput]:
     if IS_LINUX:
         return _list_microphones_linux()
@@ -750,9 +784,9 @@ def resolve_microphone(source_id: Optional[str], name: Optional[str],
     if source_id in by_id and (not name or by_id[source_id].name == name):
         return by_id[source_id]
     if name:
-        for m in mics:
-            if m.name == name:
-                return m
+        matches = [m for m in mics if m.name == name]
+        if len(matches) == 1:
+            return matches[0]
     return None
 
 

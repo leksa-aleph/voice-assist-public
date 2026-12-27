@@ -383,7 +383,6 @@ class EngineModeTest(unittest.TestCase):
     def test_quick_switches_end_in_last_requested_state(self):
         import engine
         import asr_onnx
-        import asr_parakeet
         built = []
 
         def fake(cls):
@@ -400,13 +399,13 @@ class EngineModeTest(unittest.TestCase):
                     self.threads = n
             return Fake
 
-        FakeG, FakeP = fake(asr_onnx.GigaAM), fake(asr_parakeet.Parakeet)
+        FakeG = fake(asr_onnx.GigaAM)
         eng = engine.TranscriberEngine('me')
         eng.view = 'orig'
 
         def make():
             time.sleep(0.2)             # грузится не мгновенно
-            stt = (FakeP if eng.multilang else FakeG)(eng.use_gpu)
+            stt = FakeG(eng.use_gpu)
             stt.want_gpu = eng.use_gpu
             built.append(stt)
             return stt
@@ -415,23 +414,28 @@ class EngineModeTest(unittest.TestCase):
         eng.stt = FakeG(False)
         eng.stt.want_gpu = False
         modes = []
-        eng.mode_changed.connect(lambda on, err: modes.append(on))
+        # This test owns no event loop. Do not leave a queued Python callback
+        # for the next test's QApplication after the engine has been destroyed.
+        from PyQt6.QtCore import Qt
+        eng.mode_changed.connect(lambda on, err: modes.append(on), Qt.ConnectionType.DirectConnection)
         eng.set_gpu(True)
         eng.set_language(True)
         eng.set_gpu(False)
         eng.set_language(True)
         for _ in range(100):
             time.sleep(0.05)
-            if not eng._cfg_lock.locked() and built and isinstance(eng.stt, FakeP):
+            if not eng._cfg_lock.locked() and eng.stt.want_gpu is False and eng.multilang:
                 break
         time.sleep(0.3)
-        self.assertIsInstance(eng.stt, FakeP)           # английская, как просили последним
+        self.assertIsInstance(eng.stt, FakeG)           # GigaAM stays active in both language modes
+        self.assertTrue(eng.multilang)
         self.assertFalse(eng.stt.want_gpu)              # и без видеокарты
         self.assertLessEqual(len(built), 2)             # промежуточные состояния не собирались все
         self.assertIsNone(eng._tr)                      # вид «EN» - переводчик не нужен
         eng.stt = None
         eng._cfg_gen += 1
         eng._apply_config(eng._cfg_gen)                 # моделей нет - всё равно отвечает интерфейсу
+        self.assertTrue(modes and modes[-1])
 
     def test_gpu_loss_text_and_no_retry(self):
         """Сброс видеокарты: текст Windows (cp1251) читается, новые сессии не пробуются до перезапуска."""
@@ -553,7 +557,7 @@ class TranslateWorkerTest(unittest.TestCase):
         self.w.submit(('sent', 1, 'mon', 1, '?', 'Привет.', 0.0, time.monotonic()))
         self.w.submit(('close', 1, 'mon', 1, '?', 'Hello. Привет.', 0.0, None))
         self.flush()
-        self.assertEqual(self.eng.history.rows, [('Hello. Привет.', 'RU(Hello.)')])
+        self.assertEqual(self.eng.history.rows, [('Hello. Привет.', 'RU(Hello.) Привет.')])
         self.assertEqual(self.w._segs, {})
 
     def test_russian_shown_only_without_original(self):

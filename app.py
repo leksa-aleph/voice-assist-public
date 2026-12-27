@@ -6,6 +6,10 @@ Voice Assist - живые субтитры русской речи для сла
 """
 from __future__ import annotations
 
+if __name__ == '__main__':
+    from multiprocessing import freeze_support
+    freeze_support()
+
 import os
 import platform
 import sys

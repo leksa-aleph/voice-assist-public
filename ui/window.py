@@ -1157,6 +1157,7 @@ class MainWindow(QWidget):
         self.home.status.set_recording(recorder is not None, getattr(recorder, 'started', None))
         self.history.sync_audio_toggle()
         if state == EngineState.READY:
+            print('Модели готовы')
             self.engine.apply_recognition_preset(self.config.recognition_preset)
             if self._start_after_load:
                 QTimer.singleShot(0, self._start_if_queued)
@@ -1299,6 +1300,7 @@ class MainWindow(QWidget):
         e.accept()  # hide now; keep the event loop/profile lock until a durable save
         if not self._exit_scheduled:
             self._exit_scheduled = True
+            print('Закрытие окна')
             self.shutdown()
             QTimer.singleShot(0, self._quit_when_saved)
 
@@ -1316,6 +1318,7 @@ class MainWindow(QWidget):
             if not self.engine.can_exit():
                 QTimer.singleShot(35, self._quit_when_saved)
                 return
+        print('Сохранение завершено, выход')
         QApplication.quit()
 
     def shutdown(self):

@@ -859,7 +859,11 @@ class TranscriberEngine(QObject):
 
     def _make_stt(self):
         gpu = self.use_gpu
-        stt = asr_onnx.GigaAM(asr_onnx.model_dir(), gpu=gpu, v4=True)
+        if sys.platform == 'win32':
+            from recognition_process import RecognitionProcess
+            stt = RecognitionProcess(gpu)
+        else:
+            stt = asr_onnx.GigaAM(asr_onnx.model_dir(), gpu=gpu, v4=True)
         stt.want_gpu = gpu     # не пересобирать, если запрошенная видеокарта не подошла
         return stt
 

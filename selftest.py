@@ -58,22 +58,27 @@ def run() -> int:
         m.recognize([a])
         return f'x{4 / (time.perf_counter() - t0):.0f}'
 
-    step('распознавание на процессоре', lambda: speed(asr_onnx.GigaAM(md, v4=v4)))
+    def cpu():
+        from recognition_process import RecognitionProcess
+        model = RecognitionProcess(False)
+        try:
+            return speed(model)
+        finally:
+            model.close_worker()
+
+    step('распознавание на процессоре', cpu)
 
     def gpu():
-        m = asr_onnx.GigaAM(md, gpu=True, v4=v4)
-        if not m.gpu:
-            return f'нет ({m.gpu_error})'
-        return speed(m)
+        from recognition_process import RecognitionProcess
+        m = RecognitionProcess(True)
+        try:
+            if not m.gpu:
+                return f'нет ({m.gpu_error})'
+            return speed(m)
+        finally:
+            m.close_worker()
 
     step('распознавание на видеокарте', gpu)
-
-    def dml_path():
-        import psutil
-        paths = {m.path for m in psutil.Process().memory_maps() if m.path.lower().endswith('directml.dll')}
-        return ', '.join(sorted(paths)) or 'не загружен'
-
-    step('DirectML', dml_path)
 
     def components():
         from PyQt6.QtMultimedia import QMediaPlayer

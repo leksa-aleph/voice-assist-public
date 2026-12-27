@@ -204,6 +204,10 @@ def gpu_turn():
 
 def release_gpu(model):
     """Выгрузить сессию видеокарты - тоже в очереди: деструктор работает с устройством."""
+    close = getattr(model, 'close_worker', None)
+    if close is not None:
+        close()
+        return
     with GPU_LOCK:
         model.gpu = False
         model._gpu = None
